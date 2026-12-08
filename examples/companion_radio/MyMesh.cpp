@@ -1,7 +1,7 @@
 #include "MyMesh.h"
 
 #include <Arduino.h> // needed for PlatformIO
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_WS_TRANSPORT)
 #include <WiFi.h>
 #endif
 #include <Mesh.h>
@@ -2129,7 +2129,7 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     return true;
   }
 
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_WS_TRANSPORT)
   if (memcmp(command, "set wifi.ssid ", 14) == 0) {
     StrHelper::strncpy(_prefs.wifi_ssid, &command[14], sizeof(_prefs.wifi_ssid));
     savePrefs();

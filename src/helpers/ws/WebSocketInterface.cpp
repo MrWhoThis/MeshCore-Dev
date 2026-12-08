@@ -1,0 +1,322 @@
+#include "WebSocketInterface.h"
+#include <Arduino.h>
+#include <esp_random.h>
+
+#ifdef WS_DEBUG_LOGGING
+  #define WSI_LOG(fmt, ...) Serial.printf("[ws] " fmt "\n", ##__VA_ARGS__)
+#else
+  #define WSI_LOG(...) do {} while (0)
+#endif
+
+// companion protocol codes this class needs to recognise
+#define CP_CMD_SYNC_NEXT_MESSAGE   10
+#define CP_RESP_CONTACTS_START     2
+#define CP_RESP_CONTACT            3
+#define CP_RESP_CONTACT_MSG_RECV   7
+#define CP_RESP_CHANNEL_MSG_RECV   8
+#define CP_RESP_CONTACT_MSG_RECV3  16
+#define CP_RESP_CHANNEL_MSG_RECV3  17
+#define CP_PUSH_THRESHOLD          0x80
+#define CP_PUSH_MSG_WAITING        0x83
+
+#define PING_INTERVAL_MS     25000UL
+#define IDLE_TIMEOUT_MS      75000UL
+#define INFLIGHT_TIMEOUT_MS  20000UL
+#define PUMP_BUDGET          16
+#define WRITE_BUSY_BYTES     (4 * 1024)   // back-pressure for streamed replies (GET_CONTACTS)
+
+static bool isMessageCode(uint8_t c) {
+  return c == CP_RESP_CONTACT_MSG_RECV || c == CP_RESP_CHANNEL_MSG_RECV ||
+         c == CP_RESP_CONTACT_MSG_RECV3 || c == CP_RESP_CHANNEL_MSG_RECV3;
+}
+
+bool WebSocketInterface::begin(const uint8_t* pubkey, TimeCallback on_server_time) {
+  memcpy(_pubkey, pubkey, 32);
+  _on_time = on_server_time;
+  do { _boot_id = esp_random(); } while (_boot_id == 0);
+
+  _settings.load();
+  if (!_settings.isConfigured() || !_settings.parseUrl()) {
+    WSI_LOG("not configured (WS_SERVER_URL / WS_DEVICE_TOKEN) — transport disabled");
+    return false;
+  }
+  if (!_ring.begin(WS_RING_SLOTS)) {
+    WSI_LOG("could not allocate replay ring");
+    return false;
+  }
+  _ota.begin(&_settings);
+  if (!_link.begin(&_settings)) {
+    WSI_LOG("could not start link task");
+    return false;
+  }
+  WSI_LOG("boot %08x, ring %u slots, server %s", (unsigned)_boot_id, (unsigned)_ring.capacity(), _settings.url);
+  _ready = true;
+  return true;
+}
+
+bool WebSocketInterface::isWriteBusy() const {
+  return _ready && _live && _link.outboundFree() < WRITE_BUSY_BYTES;
+}
+
+// --- MyMesh -> server ---
+
+size_t WebSocketInterface::writeFrame(const uint8_t src[], size_t len) {
+  if (!_ready || len == 0) return len;
+  uint8_t code = src[0];
+
+  // The reply to our own SYNC_NEXT_MESSAGE (written synchronously while
+  // MyMesh handles it): a message becomes a PUSH; NO_MORE ends the drain.
+  if (_sync_injected && code < CP_PUSH_THRESHOLD) {
+    _sync_injected = false;
+    if (isMessageCode(code)) {
+      pushSequenced(src, len);
+      _sync_wanted = true;   // there may be more
+    }
+    return len;
+  }
+
+  if (code == CP_PUSH_MSG_WAITING) {   // we deliver messages ourselves
+    _sync_wanted = true;
+    return len;
+  }
+
+  if (code >= CP_PUSH_THRESHOLD) {
+    pushSequenced(src, len);
+    return len;
+  }
+
+  // reply to a server command
+  if (_server_inflight && code != CP_RESP_CONTACTS_START && code != CP_RESP_CONTACT) {
+    _server_inflight = false;
+  }
+  if (_live) {
+    uint8_t env[1 + MAX_FRAME_SIZE];
+    if (len > MAX_FRAME_SIZE) len = MAX_FRAME_SIZE;
+    env[0] = WS_T_RESP;
+    memcpy(env + 1, src, len);
+    if (!sendEnvelope(env, 1 + len)) WSI_LOG("outbound full, RESP 0x%02x dropped", code);
+  }
+  return len;
+}
+
+void WebSocketInterface::pushSequenced(const uint8_t* frame, size_t len) {
+  uint32_t dropped = 0;
+  _ring.push(frame, len, &dropped);
+  if (dropped) {
+    if (_gap_count == 0) _gap_first = dropped;
+    _gap_count++;
+    if (_send_cursor < _ring.oldestSeq()) _send_cursor = _ring.oldestSeq();
+  }
+  if (_live) { flushGap(); pump(4); }
+}
+
+// --- server -> MyMesh ---
+
+size_t WebSocketInterface::checkRecvFrame(uint8_t dest[]) {
+  if (!_ready) return 0;
+
+  // Move queued messages into the ring, but never interleave with a server
+  // command whose reply MyMesh may still be streaming.
+  if (_sync_wanted && !_server_inflight && !_sync_injected) {
+    _sync_wanted = false;
+    _sync_injected = true;
+    dest[0] = CP_CMD_SYNC_NEXT_MESSAGE;
+    return 1;
+  }
+  // MyMesh answers SYNC synchronously; if it somehow didn't, don't wedge.
+  _sync_injected = false;
+
+  if (_cmd_count > 0 && !_server_inflight) {
+    CmdSlot& c = _cmds[_cmd_head];
+    size_t n = c.len;
+    memcpy(dest, c.data, n);
+    _cmd_head = (_cmd_head + 1) % CMD_FIFO;
+    _cmd_count--;
+    _server_inflight = true;
+    _inflight_since = millis();
+    return n;
+  }
+  return 0;
+}
+
+// --- main-loop work ---
+
+void WebSocketInterface::loop() {
+  if (!_ready) return;
+
+  uint8_t item[WS_MAX_ENVELOPE + 1];
+  for (int i = 0; i < 16; i++) {
+    size_t n = _link.receive(item, sizeof(item));
+    if (!n) break;
+    handleInbound(item, n);
+  }
+
+  if (_live) {
+    flushGap();
+    pump(PUMP_BUDGET);
+    sendOtaStatuses();
+
+    unsigned long now = millis();
+    if (now - _last_ping_ms > PING_INTERVAL_MS) {
+      _last_ping_ms = now;
+      uint8_t env[5] = { WS_T_PING };
+      ws_put_u32(env + 1, ++_ping_nonce);
+      sendEnvelope(env, sizeof(env));
+    }
+    if (now - _last_rx_ms > IDLE_TIMEOUT_MS) {
+      WSI_LOG("server silent for %lus, reconnecting", (now - _last_rx_ms) / 1000);
+      _last_rx_ms = now;
+      _link.requestReconnect();
+    }
+  }
+
+  if (_server_inflight && millis() - _inflight_since > INFLIGHT_TIMEOUT_MS) {
+    _server_inflight = false;   // a command that produced no terminal reply
+  }
+
+  _ota.loop();
+}
+
+void WebSocketInterface::handleInbound(const uint8_t* item, size_t len) {
+  switch (item[0]) {
+    case LINK_EV_CONNECTED:
+      _gen = len > 1 ? item[1] : 0;
+      _link_up = true;
+      _live = false;
+      _last_rx_ms = millis();
+      sendHello();
+      break;
+    case LINK_EV_DISCONNECTED:
+      _link_up = false;
+      _live = false;
+      _server_inflight = false;
+      _cmd_count = 0;
+      break;
+    case LINK_EV_ENVELOPE:
+      if (len > 1) handleEnvelope(item + 1, len - 1);
+      break;
+  }
+}
+
+void WebSocketInterface::handleEnvelope(const uint8_t* env, size_t len) {
+  _last_rx_ms = millis();
+  uint8_t type = env[0];
+  const uint8_t* b = env + 1;
+  int blen = (int)len - 1;
+
+  switch (type) {
+    case WS_T_WELCOME: {
+      if (blen < 13) break;
+      uint32_t boot = ws_get_u32(b + 1);
+      uint32_t acked = ws_get_u32(b + 5);
+      uint32_t server_time = ws_get_u32(b + 9);
+      if (boot == _boot_id) _ring.ackUpTo(acked);
+      else acked = 0;
+      _send_cursor = acked + 1 > _ring.oldestSeq() ? acked + 1 : _ring.oldestSeq();
+      _live = true;
+      _last_ping_ms = millis();
+      WSI_LOG("WELCOME acked %u, replaying %u", (unsigned)acked, (unsigned)(_ring.nextSeq() - _send_cursor));
+      if (_on_time && server_time) _on_time(server_time);
+      _ota.onWelcome();
+      break;
+    }
+    case WS_T_ACK:
+      if (blen >= 4) _ring.ackUpTo(ws_get_u32(b));
+      break;
+    case WS_T_CMD:
+      if (blen < 1 || blen > MAX_FRAME_SIZE) break;
+      if (_cmd_count >= CMD_FIFO) { WSI_LOG("command FIFO full, dropping 0x%02x", b[0]); break; }
+      {
+        CmdSlot& c = _cmds[(_cmd_head + _cmd_count) % CMD_FIFO];
+        c.len = (uint16_t)blen;
+        memcpy(c.data, b, blen);
+        _cmd_count++;
+      }
+      break;
+    case WS_T_PING: {
+      if (blen < 4) break;
+      uint8_t pong[5] = { WS_T_PONG };
+      memcpy(pong + 1, b, 4);
+      sendEnvelope(pong, sizeof(pong));
+      break;
+    }
+    case WS_T_PONG:
+      break;
+    case WS_T_OTA_OFFER: {
+      WsOtaOffer o = {};
+      int p = 0, n;
+      if ((n = ws_get_str(b + p, blen - p, o.version, sizeof(o.version))) < 0) break;
+      p += n;
+      if (blen - p < 4 + 32 + 64) break;
+      o.size = ws_get_u32(b + p); p += 4;
+      memcpy(o.sha256, b + p, 32); p += 32;
+      memcpy(o.signature, b + p, 64); p += 64;
+      if ((n = ws_get_str(b + p, blen - p, o.url, sizeof(o.url))) < 0) break;
+      _ota.start(o);
+      break;
+    }
+    default:
+      WSI_LOG("ignoring envelope type 0x%02x", type);
+      break;
+  }
+}
+
+void WebSocketInterface::sendHello() {
+  uint8_t env[WS_MAX_ENVELOPE];
+  int p = 0;
+  env[p++] = WS_T_HELLO;
+  env[p++] = WS_PROTOCOL_VERSION;
+  ws_put_u32(env + p, WS_CAP_PUSH_MESSAGES | WS_CAP_OTA); p += 4;
+  ws_put_u32(env + p, _boot_id); p += 4;
+  ws_put_u32(env + p, _ring.oldestSeq()); p += 4;
+  ws_put_u32(env + p, _ring.nextSeq()); p += 4;
+  p += ws_put_str(env + p, WS_FW_VERSION);
+  p += ws_put_str(env + p, WS_BOARD);
+  memcpy(env + p, _pubkey, 32); p += 32;
+  env[p++] = _ota.helloResult();
+  sendEnvelope(env, p);
+  WSI_LOG("HELLO sent (holding %u..%u)", (unsigned)_ring.oldestSeq(), (unsigned)(_ring.nextSeq() - 1));
+}
+
+bool WebSocketInterface::sendEnvelope(const uint8_t* env, size_t len) {
+  if (!_link_up) return false;
+  return _link.send(_gen, env, len);
+}
+
+void WebSocketInterface::flushGap() {
+  if (!_gap_count) return;
+  uint8_t env[9] = { WS_T_GAP };
+  ws_put_u32(env + 1, _gap_first);
+  ws_put_u32(env + 5, _gap_count);
+  if (sendEnvelope(env, sizeof(env))) {
+    WSI_LOG("reported GAP of %u from seq %u", (unsigned)_gap_count, (unsigned)_gap_first);
+    _gap_count = 0;
+  }
+}
+
+void WebSocketInterface::pump(int budget) {
+  uint8_t env[5 + MAX_FRAME_SIZE];
+  while (_live && budget-- > 0 && _send_cursor < _ring.nextSeq()) {
+    const uint8_t* frame;
+    size_t len;
+    if (!_ring.get(_send_cursor, &frame, &len)) { _send_cursor = _ring.oldestSeq(); continue; }
+    env[0] = WS_T_PUSH;
+    ws_put_u32(env + 1, _send_cursor);
+    memcpy(env + 5, frame, len);
+    if (!sendEnvelope(env, 5 + len)) break;   // outbound full: retry next loop
+    _send_cursor++;
+  }
+}
+
+void WebSocketInterface::sendOtaStatuses() {
+  WsOtaStatus s;
+  while (_ota.pollStatus(&s)) {
+    uint8_t env[3 + 1 + sizeof(s.detail)];
+    int p = 0;
+    env[p++] = WS_T_OTA_STATUS;
+    env[p++] = s.state;
+    env[p++] = s.progress;
+    p += ws_put_str(env + p, s.detail);
+    sendEnvelope(env, p);
+  }
+}
