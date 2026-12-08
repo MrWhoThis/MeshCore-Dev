@@ -55,7 +55,7 @@ public:
   uint8_t default_scope_key[16];
   float tz_offset = 0;
   float adc_multiplier = 0;   // battery ADC multiplier, 0 = board default
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_WS_TRANSPORT)
   #ifndef WIFI_SSID
     #define WIFI_SSID ""
   #endif
@@ -243,7 +243,7 @@ private:
 
   DynamicConfigSerializer custom;
 
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_WS_TRANSPORT)
   class WiFiPrefs : public ConfigSerializer {
     NodePrefs* _parent;
   protected:
@@ -292,7 +292,7 @@ protected:
     def("repeat", repeat);
     def("comp", companion);
     def("custom", custom);
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_WS_TRANSPORT)
     def("wifi", wifi);
 #endif
 #ifdef DISPLAY_CLASS
@@ -301,7 +301,7 @@ protected:
   }
 public:
   NodePrefs() : radio(this), gps(this), companion(this), custom(&radio)
-#ifdef ENABLE_WIFI_INTERFACE
+#if defined(ENABLE_WIFI_INTERFACE) || defined(ENABLE_WS_TRANSPORT)
     , wifi(this)
 #endif
 #ifdef DISPLAY_CLASS
