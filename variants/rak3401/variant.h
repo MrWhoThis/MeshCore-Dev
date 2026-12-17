@@ -86,9 +86,10 @@ extern "C"
 // LPCOMP wake configuration (voltage recovery from SYSTEMOFF)
 // AIN3 = P0.05 = PIN_A0 / PIN_VBAT_READ
 #define PWRMGT_LPCOMP_AIN 3
-// Wake level must stay above PWRMGT_VOLTAGE_BOOTLOCK: the comparator only fires on an upward crossing, so
-// waking below the boot level would re-arm it with the input already high and the board would stay off.
-#define PWRMGT_LPCOMP_REFSEL 13  // 11/16 VDD (~3.57-3.92V for VDD 3.0-3.3V)
+#define PWRMGT_LPCOMP_REFSEL 4  // 5/8 VDD (~3.24-3.57V for VDD 3.0-3.3V)
+// The comparator only fires on an upward crossing. If VDD sags, 5/8 can fall below PWRMGT_VOLTAGE_BOOTLOCK,
+// and arming it with the input already above would leave the board off. This higher level is used then.
+#define PWRMGT_LPCOMP_REFSEL_FALLBACK 13  // 11/16 VDD (~3.57-3.92V for VDD 3.0-3.3V)
 
 // Other pins
 #define WB_I2C1_SDA (13) // SENSOR_SLOT IO_SLOT

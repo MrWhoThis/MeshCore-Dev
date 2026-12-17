@@ -22,6 +22,13 @@ void RAK3401Board::initiateShutdown(uint8_t reason) {
   if (reason == SHUTDOWN_REASON_LOW_VOLTAGE ||
       reason == SHUTDOWN_REASON_BOOT_PROTECT) {
     configureVoltageWake(power_config.lpcomp_ain_channel, power_config.lpcomp_refsel);
+
+    // Already above the wake level? Then no upward crossing can follow, so arm the higher level
+    NRF_LPCOMP->TASKS_SAMPLE = 1;
+    delayMicroseconds(50);
+    if (NRF_LPCOMP->RESULT == LPCOMP_RESULT_RESULT_Above) {
+      configureVoltageWake(power_config.lpcomp_ain_channel, PWRMGT_LPCOMP_REFSEL_FALLBACK);
+    }
   }
 
   enterSystemOff(reason);
