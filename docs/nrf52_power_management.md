@@ -39,6 +39,7 @@ Shutdown reason codes (stored in GPREGRET2):
 |-------------------------------------------|-------------|-------------|-----------|
 | Seeed Studio XIAO nRF52840 (`xiao_nrf52`) | Yes         | Yes         | Yes       |
 | RAK4631 (`rak4631`)                       | Yes         | Yes         | Yes       |
+| RAK3401 1W (`rak3401`)                    | Yes         | Yes         | Yes       |
 | Heltec T114 (`heltec_t114`)               | Yes         | Yes         | Yes       |
 | GAT562 Mesh Watch13                       | Yes         | Yes         | Yes       |
 | Promicro nRF52840                         | No          | No          | No        |

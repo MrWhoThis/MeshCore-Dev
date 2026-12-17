@@ -1,0 +1,32 @@
+name: Build RAK3401 1W Repeater
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'claude/rak3401-*'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Repo
+        uses: actions/checkout@v6
+
+      - name: Setup Build Environment
+        uses: ./.github/actions/setup-build-environment
+
+      - name: Build Firmware
+        env:
+          FIRMWARE_VERSION: "1.18-filter-acl-lowbatt"
+        run: /usr/bin/env bash build.sh build-firmware RAK_3401_repeater
+
+      - name: Upload Firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: RAK_3401_repeater
+          path: out
+          if-no-files-found: error

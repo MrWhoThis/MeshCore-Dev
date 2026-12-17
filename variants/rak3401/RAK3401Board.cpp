@@ -26,7 +26,30 @@ void RAK3401Board::initiateShutdown(uint8_t reason) {
 
   enterSystemOff(reason);
 }
+
+// Switch off before the battery gets low enough to freeze the chip
+void RAK3401Board::checkRuntimeVoltage() {
+  if (millis() - last_voltage_check < 30000) return;
+  last_voltage_check = millis();
+
+  // USB power and readings under 1 V don't count, same as the boot check
+  uint16_t mv = getBattMilliVolts();
+  bool low = !isExternalPowered() && mv > 1000 && mv < PWRMGT_VOLTAGE_RUNTIME;
+  low_voltage_count = low ? low_voltage_count + 1 : 0;
+
+  if (low_voltage_count >= 3) {   // 3 in a row, so a dip during a transmit doesn't count
+    shutdownPeripherals();        // the radio and GPS would keep drawing power otherwise
+    initiateShutdown(SHUTDOWN_REASON_LOW_VOLTAGE);
+  }
+}
 #endif
+
+void RAK3401Board::loop() {
+  NRF52BoardDCDC::loop();   // feeds the watchdog
+#ifdef NRF52_POWER_MANAGEMENT
+  checkRuntimeVoltage();
+#endif
+}
 
 void RAK3401Board::begin() {
   NRF52BoardDCDC::begin();

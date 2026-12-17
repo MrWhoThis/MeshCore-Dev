@@ -14,11 +14,16 @@
 class RAK3401Board : public NRF52BoardDCDC {
 protected:
 #ifdef NRF52_POWER_MANAGEMENT
+  uint32_t last_voltage_check = 0;
+  uint8_t low_voltage_count = 0;
+
+  void checkRuntimeVoltage();
   void initiateShutdown(uint8_t reason) override;
 #endif
 public:
   RAK3401Board() : NRF52Board("RAK3401_OTA") {}
   void begin();
+  void loop() override;
 
   #define BATTERY_SAMPLES 8
 
