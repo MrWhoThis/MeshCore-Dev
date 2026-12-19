@@ -90,6 +90,9 @@ extern "C"
 // The comparator only fires on an upward crossing. If VDD sags, 5/8 can fall below PWRMGT_VOLTAGE_BOOTLOCK,
 // and arming it with the input already above would leave the board off. This higher level is used then.
 #define PWRMGT_LPCOMP_REFSEL_FALLBACK 13  // 11/16 VDD (~3.57-3.92V for VDD 3.0-3.3V)
+// A low-battery shutdown this soon after waking from one arms the fallback level instead,
+// so a cell that only just recovers has to charge further before the next start.
+#define PWRMGT_QUICK_RESHUTDOWN_MS (10UL * 60 * 1000)
 
 // Other pins
 #define WB_I2C1_SDA (13) // SENSOR_SLOT IO_SLOT
