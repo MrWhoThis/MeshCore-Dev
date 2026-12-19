@@ -11,8 +11,9 @@ The Connecticut Mesh has been taking floods of junk traffic coming in from nodes
 This fork adds a small, opt-in **forwarding ACL** to the Simple Repeater. Operators can stop their repeater from **re-transmitting** packets that match a source, a destination, and/or the first repeater the packets entered the mesh through. Nothing else changes:
 
 - Packets addressed to the repeater itself are still received and processed normally. Only forwarding is suppressed.
-- The ACL is **off by default**. A repeater flashed with this firmware behaves exactly like stock v1.18.0 until an admin adds rules and runs `acl on`, unless the firmware is built with a default rule list (`FWD_ACL_DEFAULTS`, see below).
-- Direct-message rules check `REQ`, `RESPONSE`, `TXT_MSG` and `PATH` packets, which carry cleartext source and destination hashes. Group rules (`acl add grp <hop> <chan>`) check channel/group messages by channel hash and first hop, since their sender is encrypted. Adverts, ACKs, trace and similar packets are never blocked.
+- The ACL is **off by default**. A repeater flashed with this firmware behaves exactly like stock v1.18.0 until an admin adds rules and runs `acl on`. No rules are built into the firmware.
+- Direct-message rules check `REQ`, `RESPONSE`, `TXT_MSG` and `PATH` packets, which carry cleartext source and destination hashes. Group rules (`acl add grp <hop> <chan>`) check channel/group messages by channel hash and first hop, since their sender is encrypted. Type rules (`acl add type <payload> <route>`) match any packet by payload type and route, within safety limits that keep acks, paths, adverts and traces flowing.
+- Any rule can be narrowed to one path hash size (`h1`, `h2`, `h3`) and to packets past a hop count (`>N`).
 
 ## Quick start (repeater admin CLI)
 
@@ -39,21 +40,37 @@ acl add grp 0 11       # drop channel 11 group messages heard straight from a di
 - `hop` can be a 1–3 byte repeater hash, `0` (not yet relayed, i.e. sent by a direct neighbour) or `*`. A short hop rule also matches longer path hashes with the same prefix, and a long rule still matches when the sender switches to smaller path hashes, so it can't be dodged that way.
 - `chan` is the 1-byte channel hash, or `*` for every channel. Unrelated channels can share a hash, so a channel rule hits all of them.
 - `grp * *` (block every group message) is rejected.
-- In `acl list` group rules show as `{n}:grp {hop}/#{chan} h={hits}`, e.g. `2:grp c8f2a1/#11 h=40`. DM and group rules share the 32-rule limit.
+- In `acl list` group rules show as `{n}:grp {hop}/#{chan} h={hits}`, e.g. `2:grp c8f2a1/#11 h=40`. All rule kinds share the 32-rule limit.
+
+## Type rules, hash sizes and hop counts
+
+**Type rules** block by what kind of packet it is and how it is routed, whoever sent it:
+
+```
+acl add type txt flood * >4        # direct messages sent as floods, once past 4 hops
+acl add type anonreq flood * >2    # login and anonymous request floods past 2 hops
+acl add type grpdata flood c8      # group data (not group text) first relayed by c8
+```
+
+- `payload` is `req` `resp` `txt` `ack` `advert` `grptxt` `grpdata` `anonreq` `path` `trace` `multi` `ctrl` `raw`, a hex number, or `*`. `route` is `flood` (plain or region-scoped), `direct` or `*`. The first hop is optional.
+- Rules for `ack`, `path`, `advert`, `trace` or `*` need a first hop or `>N`, and `type * *` on its own is refused.
+- A type rule that can match direct packets is accepted with a warning, because it breaks every route through the repeater.
+
+Every rule kind can also end with a **path hash size** and a **minimum hop count**, in that order:
+
+```
+acl add grp * d1 h1          # channel d1, only when sent with 1-byte path hashes
+acl add grp b5 d1 h1 >6      # the same, only when first relayed by b5 and past 6 hops
+acl add c8f2 08 7d h2        # pin a 2-byte hop rule to 2-byte packets
+```
+
+- `h1`/`h2`/`h3` match the sender's path hash size (the top 2 bits of the path length byte), on flood and direct packets.
+- `>N` (1–63) matches flood packets relayed more than `N` times before reaching this repeater, so the same rule catches more on repeaters far from the source.
 
 The full reference is in [docs/cli_commands.md → Forwarding ACL](./docs/cli_commands.md#forwarding-acl-repeater-only). It covers rule syntax, scope, persistence and error messages.
 
-## Building with default rules
+## Connecticut Mesh rule set
 
-To ship repeaters that start filtering straight away, set a rule list in the repeater env's `build_flags`:
-
-```ini
-  -D FWD_ACL_DEFAULTS='"c8/08/7d,c8/#11"'
-```
-
-DM rules are `hop/src/dst`, group rules are `hop/#chan`. On first boot, and again whenever a firmware with a *different* list is flashed, the list replaces the saved rules and turns the ACL on (or off, if the list is empty). CLI changes made after that persist across reboots. Details, including error handling and downgrades, are in [docs/cli_commands.md → Build-time default rules](./docs/cli_commands.md#build-time-default-rules-fwd_acl_defaults).
-
-### Connecticut Mesh rule set
 
 These are the rules that block the current flood on the Connecticut Mesh. The junk traffic is a back-and-forth between node `08` and nodes `7d` and `11`, entering the mesh through repeater `c8`. Blocking both directions of each conversation at `c8` stops it from being re-flooded across the state and burning airtime and battery on every repeater along the way, while all other traffic through `c8` keeps flowing.
 
@@ -73,13 +90,7 @@ These are the rules that block the current flood on the Connecticut Mesh. The ju
 | `c8/7d/08` | `7d` → `08` |
 | `c8/11/08` | `11` → `08` (covers the return direction) |
 
-To build them in as defaults:
-
-```ini
-  -D FWD_ACL_DEFAULTS='"c8/08/7d,c8/08/11,c8/7d/08,c8/11/08"'
-```
-
-Or enter them by hand on a running repeater:
+Enter them on each repeater after flashing (rules from older builds of this fork are not carried over):
 
 ```
 acl add c8 08 7d
@@ -89,7 +100,7 @@ acl add c8 11 08
 acl on
 ```
 
-#### Example offending packet
+### Example offending packet
 
 A captured copy of the flood traffic:
 
@@ -113,7 +124,7 @@ It is a private message from `08` to `7d` sent as a **flood** instead of along a
 
 | File | Change |
 |---|---|
-| `examples/simple_repeater/ForwardACL.{h,cpp}` | Rule matching, CLI parsing, save/load to `/fwd_acl`, `FWD_ACL_DEFAULTS` parsing |
+| `examples/simple_repeater/ForwardACL.{h,cpp}` | Rule matching, CLI parsing, save/load to `/fwd_acl` |
 | `examples/simple_repeater/MyMesh.{h,cpp}` | Hooks the ACL into `allowPacketForward()` and the CLI |
 | `test/test_forward_acl/` | Native unit tests (`pio test -e native -f test_forward_acl`) |
 | `docs/cli_commands.md` | Forwarding ACL documentation |

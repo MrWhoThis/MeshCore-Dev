@@ -257,10 +257,12 @@ TEST(ForwardACL, CorruptFileGivesEmptyDisabled) {
   memcpy(buf, good, len);                check_bad(buf, len - 1);   // truncated
   memcpy(buf, good, len); buf[len] = 0;  check_bad(buf, len + 1);   // trailing junk
   memcpy(buf, good, len); buf[6] = 200;  check_bad(buf, len);       // count too big
-  // v2 entry at offset 7: hop[3] | hop_len(10) | kind(11) | src(12) | dst(13) | flags(14)
+  memcpy(buf, good, len); buf[4] = 2;    check_bad(buf, len);       // old v2 file is not migrated
+  // v3 entry at offset 7: hop[3] | hop_len(10) | kind(11) | src(12) | dst(13) | flags(14) | limits(15)
   memcpy(buf, good, len); buf[10] = 7;   check_bad(buf, len);       // bad hop_len
   memcpy(buf, good, len); buf[10] = 0; buf[14] = 3; check_bad(buf, len);  // all-wildcard entry
-  memcpy(buf, good, len); buf[11] = 2;   check_bad(buf, len);       // unknown kind
+  memcpy(buf, good, len); buf[11] = 3;   check_bad(buf, len);       // unknown kind
+  memcpy(buf, good, len); buf[11] = ACL_KIND_TYPE; buf[12] = 0x10; check_bad(buf, len);  // payload type > 15
   memcpy(buf, good, len); buf[11] = ACL_KIND_GRP; check_bad(buf, len);   // grp rule with a src
   memcpy(buf, good, len); buf[14] = 0x80; check_bad(buf, len);      // unknown flag
   memcpy(buf, good, len); buf[14] = ACL_FLAG_HOP_ZERO; check_bad(buf, len);  // zero-hop with hop bytes
@@ -450,10 +452,10 @@ TEST(ForwardACLHop, ZeroHopMatchesOnlyUnrelayedFlood) {
 TEST(ForwardACLCli, GroupCommands) {
   ForwardACL acl;
   char reply[160];
-  EXPECT_FALSE(acl.handleCommand("add grp c8", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan>");
-  EXPECT_FALSE(acl.handleCommand("add grp c8 7d 01", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan>");
-  EXPECT_FALSE(acl.handleCommand("add grp", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan>");
-  EXPECT_FALSE(acl.handleCommand("add c8 7d", reply)); EXPECT_STREQ(reply, "ERR: usage acl add <hop> <src> <dst> | add grp <hop> <chan>");
+  EXPECT_FALSE(acl.handleCommand("add grp c8", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
+  EXPECT_FALSE(acl.handleCommand("add grp c8 7d 01", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
+  EXPECT_FALSE(acl.handleCommand("add grp", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
+  EXPECT_FALSE(acl.handleCommand("add c8 7d", reply)); EXPECT_STREQ(reply, "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add type ...");
   EXPECT_FALSE(acl.handleCommand("add grp zz 7d", reply)); EXPECT_STREQ(reply, "ERR: bad hex");
   EXPECT_FALSE(acl.handleCommand("add grp c8 7dd", reply)); EXPECT_STREQ(reply, "ERR: bad hex");
   EXPECT_FALSE(acl.handleCommand("add grp c8f2a1b3 7d", reply)); EXPECT_STREQ(reply, "ERR: bad hex");
@@ -476,7 +478,7 @@ TEST(ForwardACLCli, GroupCommands) {
   EXPECT_STREQ(reply, "5:grp 00/#* h=0\n6:c8f2a1/08/* h=0\n(page 2/2)");
 }
 
-TEST(ForwardACLFile, RoundTripV2) {
+TEST(ForwardACLFile, RoundTripV3) {
   ForwardACL acl;
   char reply[160];
   acl.handleCommand("add grp c8f2a1 7d", reply);
@@ -486,61 +488,13 @@ TEST(ForwardACLFile, RoundTripV2) {
   uint8_t buf[ForwardACL::MAX_SERIALISED_SIZE];
   size_t len = acl.serialise(buf, sizeof(buf));
   EXPECT_EQ(len, ForwardACL::HEADER_SIZE + 4 * ForwardACL::ENTRY_SIZE);
-  EXPECT_EQ(buf[4], 2);   // file version
+  EXPECT_EQ(buf[4], 3);   // file version
 
   ForwardACL b;
   ASSERT_TRUE(b.deserialise(buf, len));
   EXPECT_FALSE(b.isEnabled());
   b.handleCommand("list", reply);
   EXPECT_STREQ(reply, "1:grp c8f2a1/#7d h=0\n2:grp 0/#* h=0\n3:0/08/* h=0\n4:c8f2a1/*/7d h=0");
-}
-
-TEST(ForwardACLFile, LoadsV1File) {
-  // v1: magic | ver=1 | enabled | count | entries of hop[2] hop_len src dst flags
-  const uint8_t v1[] = {
-    'F', 'A', 'C', 'L', 1, 1, 3,
-    0xc8, 0x00, 1, 0x08, 0x7d, 0,
-    0xc8, 0xf2, 2, 0x00, 0x7d, ACL_FLAG_SRC_ANY,
-    0x00, 0x00, 0, 0x09, 0x00, ACL_FLAG_DST_ANY,
-  };
-  ForwardACL acl;
-  ASSERT_TRUE(acl.deserialise(v1, sizeof(v1)));
-  EXPECT_TRUE(acl.isEnabled());
-  EXPECT_EQ(acl.getCount(), 3);
-  char reply[160];
-  acl.handleCommand("list", reply);
-  EXPECT_STREQ(reply, "1:c8/08/7d h=0\n2:c8f2/*/7d h=0\n3:*/09/* h=0");
-  for (int i = 0; i < acl.getCount(); i++) EXPECT_EQ(acl.getEntry(i)->kind, ACL_KIND_DM);
-
-  // migrated rules still only hit DM packets
-  Packet dm = fromHex(CAPTURED);
-  EXPECT_TRUE(acl.shouldBlock(&dm));
-  Packet grp = groupPacket();
-  EXPECT_FALSE(acl.shouldBlock(&grp));
-
-  // and are re-saved as v2
-  uint8_t buf[ForwardACL::MAX_SERIALISED_SIZE];
-  size_t len = acl.serialise(buf, sizeof(buf));
-  EXPECT_EQ(buf[4], 2);
-  EXPECT_EQ(len, ForwardACL::HEADER_SIZE + 3 * ForwardACL::ENTRY_SIZE);
-  ForwardACL b;
-  ASSERT_TRUE(b.deserialise(buf, len));
-  b.handleCommand("list", reply);
-  EXPECT_STREQ(reply, "1:c8/08/7d h=0\n2:c8f2/*/7d h=0\n3:*/09/* h=0");
-}
-
-TEST(ForwardACLFile, RejectsBadV1) {
-  auto bad = [](std::initializer_list<uint8_t> bytes) {
-    std::vector<uint8_t> v(bytes);
-    ForwardACL acl;
-    EXPECT_FALSE(acl.deserialise(v.data(), v.size()));
-    EXPECT_EQ(acl.getCount(), 0);
-    EXPECT_FALSE(acl.isEnabled());
-  };
-  bad({ 'F', 'A', 'C', 'L', 1, 1, 1, 0xc8, 0xf2, 3, 0x08, 0x7d, 0 });                  // 3-byte hop didn't exist in v1
-  bad({ 'F', 'A', 'C', 'L', 1, 1, 1, 0x00, 0x00, 0, 0x08, 0x7d, ACL_FLAG_HOP_ZERO });  // nor did zero-hop
-  bad({ 'F', 'A', 'C', 'L', 1, 1, 1, 0xc8, 0x00, 1, 0x08, 0x7d });                     // truncated entry
-  bad({ 'F', 'A', 'C', 'L', 1, 1, 1, 0xc8, 0x00, 1, 0x08, 0x7d, 0, 0, 0 });            // v2-sized entry
 }
 
 TEST(ForwardACLGroup, MoreCoverage) {
@@ -575,79 +529,313 @@ TEST(ForwardACLGroup, MoreCoverage) {
 }
 
 TEST(ForwardACLFile, UnusedBytesCanonicalised) {
-  // v2 grp entry with junk in hop[1..2] (hop_len 1), src and dst (DST_ANY)
-  const uint8_t v2[] = {
-    'F', 'A', 'C', 'L', 2, 0, 1,
-    0xc8, 0xaa, 0xbb, 1, ACL_KIND_GRP, 0x55, 0x66, ACL_FLAG_SRC_ANY | ACL_FLAG_DST_ANY,
+  // v3 grp entry with junk in hop[1..2] (hop_len 1), src and dst (DST_ANY)
+  const uint8_t v3[] = {
+    'F', 'A', 'C', 'L', 3, 0, 1,
+    0xc8, 0xaa, 0xbb, 1, ACL_KIND_GRP, 0x55, 0x66, ACL_FLAG_SRC_ANY | ACL_FLAG_DST_ANY, 0x41,
   };
   ForwardACL acl;
-  ASSERT_TRUE(acl.deserialise(v2, sizeof(v2)));
+  ASSERT_TRUE(acl.deserialise(v3, sizeof(v3)));
   const AclEntry* e = acl.getEntry(0);
   EXPECT_EQ(e->hop[1], 0); EXPECT_EQ(e->hop[2], 0); EXPECT_EQ(e->src, 0); EXPECT_EQ(e->dst, 0);
   uint8_t buf[ForwardACL::MAX_SERIALISED_SIZE];
   size_t len = acl.serialise(buf, sizeof(buf));
   const uint8_t expect[] = {
-    'F', 'A', 'C', 'L', 2, 0, 1,
-    0xc8, 0x00, 0x00, 1, ACL_KIND_GRP, 0x00, 0x00, ACL_FLAG_SRC_ANY | ACL_FLAG_DST_ANY,
+    'F', 'A', 'C', 'L', 3, 0, 1,
+    0xc8, 0x00, 0x00, 1, ACL_KIND_GRP, 0x00, 0x00, ACL_FLAG_SRC_ANY | ACL_FLAG_DST_ANY, 0x41,
   };
   ASSERT_EQ(len, sizeof(expect));
   EXPECT_EQ(memcmp(buf, expect, len), 0);
 }
 
-TEST(ForwardACL, LoadDefaultsFromBuildSpec) {
-  ForwardACL acl;
-  EXPECT_EQ(acl.loadDefaults("c8/08/7d,c8/08/11;c8/7d/08 c8/11/08"), 4);
-  EXPECT_TRUE(acl.isEnabled());
-  char reply[160];
-  acl.handleCommand(" list", reply);
-  EXPECT_STREQ(reply, "1:c8/08/7d h=0\n2:c8/08/11 h=0\n3:c8/7d/08 h=0\n4:c8/11/08 h=0");
 
-  // captured packet is a flood from 08 to 7d whose first hop is c8 -> rule 1 blocks it
+// ---- type rules, '>N' minimum hops, hN path hash size ----
+
+// header-only packet: 'route' ROUTE_TYPE_*, payload type 't', 'hops' path hashes of 'size' bytes.
+// The first hop is c8 / c8f2 / c8f2a1 (by size); payload is the captured DM's (dest 7d, src 08).
+static Packet makePkt(uint8_t route, uint8_t t, uint8_t size, uint8_t hops, uint8_t first = 0xc8) {
   Packet p = fromHex(CAPTURED);
-  EXPECT_TRUE(acl.shouldBlock(&p));
-  EXPECT_EQ(acl.getHits(0), 1u);
+  p.header = route | (t << PH_TYPE_SHIFT);
+  p.setPathHashSizeAndCount(size, hops);
+  const uint8_t lead[3] = { first, 0xf2, 0xa1 };
+  for (int i = 0; i < hops * size; i++) p.path[i] = i < size ? lead[i] : 0x11;
+  return p;
 }
 
-TEST(ForwardACL, LoadDefaultsWildcardsAndEmpty) {
+static bool blockedByCmd(const char* cmd, const Packet& p) {
   ForwardACL acl;
-  EXPECT_EQ(acl.loadDefaults("c8f2/*/7d"), 1);
-  EXPECT_EQ(acl.loadDefaults(""), 0);
-  EXPECT_FALSE(acl.isEnabled());
+  char reply[160];
+  EXPECT_TRUE(acl.handleCommand(cmd, reply)) << cmd << " -> " << reply;
+  acl.setEnabled(true);
+  return acl.shouldBlock(&p);
 }
 
-TEST(ForwardACL, LoadDefaultsRejectsBadSpec) {
+static std::string addReply(ForwardACL& acl, const char* cmd) {
+  char reply[160];
+  acl.handleCommand(cmd, reply);
+  return reply;
+}
+
+TEST(ForwardACLType, EveryPayloadType) {
+  const char* names[16] = { "req", "resp", "txt", "ack", "advert", "grptxt", "grpdata", "anonreq",
+                            "path", "trace", "multi", "ctrl", "0x0c", "0x0d", "0x0e", "raw" };
+  for (int t = 0; t < 16; t++) {
+    std::string cmd = std::string("add type ") + names[t] + " flood c8";
+    for (int u = 0; u < 16; u++) {
+      Packet p = makePkt(ROUTE_TYPE_FLOOD, u, 1, 3);
+      EXPECT_EQ(blockedByCmd(cmd.c_str(), p), t == u) << cmd << " vs type " << u;
+    }
+  }
+  // a type rule reads only the header, so even an empty payload matches
+  Packet p = makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_MULTIPART, 1, 2);
+  p.payload_len = 0;
+  EXPECT_TRUE(blockedByCmd("add type multi flood c8", p));
+  // payload type as hex
+  EXPECT_TRUE(blockedByCmd("add type 0x2 flood c8", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 1, 2)));
+  EXPECT_TRUE(blockedByCmd("add type 02 flood c8", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 1, 2)));
+  EXPECT_TRUE(blockedByCmd("add TYPE TXT FLOOD C8", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 1, 2)));
+}
+
+TEST(ForwardACLType, RouteTokens) {
+  const uint8_t routes[4] = { ROUTE_TYPE_TRANSPORT_FLOOD, ROUTE_TYPE_FLOOD, ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT };
+  for (uint8_t r : routes) {
+    Packet p = makePkt(r, PAYLOAD_TYPE_TXT_MSG, 1, 3);
+    bool flood = r == ROUTE_TYPE_FLOOD || r == ROUTE_TYPE_TRANSPORT_FLOOD;
+    EXPECT_EQ(blockedByCmd("add type txt flood", p), flood) << (int)r;
+    EXPECT_EQ(blockedByCmd("add type txt direct", p), !flood) << (int)r;
+    EXPECT_TRUE(blockedByCmd("add type txt *", p)) << (int)r;
+    EXPECT_EQ(blockedByCmd("add type txt * c8", p), flood) << (int)r;   // a hop only applies to floods
+  }
+}
+
+TEST(ForwardACLType, HopZeroAndPrefix) {
+  EXPECT_TRUE(blockedByCmd("add type grptxt flood 0", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_GRP_TXT, 1, 0)));
+  EXPECT_FALSE(blockedByCmd("add type grptxt flood 0", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_GRP_TXT, 1, 1)));
+  EXPECT_TRUE(blockedByCmd("add type grptxt flood c8f2", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_GRP_TXT, 2, 3)));
+  EXPECT_TRUE(blockedByCmd("add type grptxt flood c8f2", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_GRP_TXT, 1, 3)));
+  EXPECT_FALSE(blockedByCmd("add type grptxt flood c8f3", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_GRP_TXT, 2, 3)));
+}
+
+TEST(ForwardACLLimits, MinHopsOnTypeRules) {
+  for (uint8_t hops = 0; hops <= 8; hops++) {
+    Packet p = makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 1, hops);
+    EXPECT_EQ(blockedByCmd("add type txt flood * >4", p), hops > 4) << (int)hops;
+  }
+  Packet d = makePkt(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_TXT_MSG, 1, 9);
+  EXPECT_FALSE(blockedByCmd("add type txt * * >4", d));   // direct packets never match '>N'
+  Packet tf = makePkt(ROUTE_TYPE_TRANSPORT_FLOOD, PAYLOAD_TYPE_TXT_MSG, 1, 9);
+  EXPECT_TRUE(blockedByCmd("add type txt flood * >4", tf));
+  EXPECT_TRUE(blockedByCmd("add type txt flood * >63", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 1, 63)) == false);
+}
+
+TEST(ForwardACLLimits, MinHopsOnGroupAndPairRules) {
+  // channel d1, first relayed by b5
+  auto d1 = [](uint8_t first, uint8_t hops, uint8_t route = ROUTE_TYPE_FLOOD) {
+    Packet p = makePkt(route, PAYLOAD_TYPE_GRP_TXT, 1, hops, first);
+    p.payload[0] = 0xd1;
+    return p;
+  };
+  EXPECT_FALSE(blockedByCmd("add grp b5 d1 >6", d1(0xb5, 6)));
+  EXPECT_TRUE(blockedByCmd("add grp b5 d1 >6", d1(0xb5, 7)));
+  EXPECT_TRUE(blockedByCmd("add grp b5 d1 >6", d1(0xb5, 29)));
+  EXPECT_FALSE(blockedByCmd("add grp b5 d1 >6", d1(0xd2, 12)));
+  EXPECT_TRUE(blockedByCmd("add grp * d1 >6", d1(0xd2, 12)));
+  EXPECT_FALSE(blockedByCmd("add grp * d1 >6", d1(0xd2, 12, ROUTE_TYPE_DIRECT)));
+  Packet other = d1(0xb5, 12);
+  other.payload[0] = 0xd2;
+  EXPECT_FALSE(blockedByCmd("add grp b5 d1 >6", other));
+
+  // pair rules
+  EXPECT_FALSE(blockedByCmd("add c8 08 * >3", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 1, 3)));
+  EXPECT_TRUE(blockedByCmd("add c8 08 * >3", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 1, 4)));
+  EXPECT_FALSE(blockedByCmd("add * 08 7d >3", makePkt(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_TXT_MSG, 1, 9)));
+}
+
+TEST(ForwardACLLimits, HashSize) {
+  auto d1 = [](uint8_t size, uint8_t hops, uint8_t route = ROUTE_TYPE_FLOOD) {
+    Packet p = makePkt(route, PAYLOAD_TYPE_GRP_TXT, size, hops, 0xb5);
+    p.payload[0] = 0xd1;
+    return p;
+  };
+  EXPECT_TRUE(blockedByCmd("add grp * d1 h1", d1(1, 3)));
+  EXPECT_FALSE(blockedByCmd("add grp * d1 h1", d1(2, 3)));
+  EXPECT_FALSE(blockedByCmd("add grp * d1 h1", d1(3, 3)));
+  EXPECT_TRUE(blockedByCmd("add grp * d1 h3", d1(3, 3)));
+  for (uint8_t size = 1; size <= 3; size++) EXPECT_TRUE(blockedByCmd("add grp * d1", d1(size, 3)));   // no hN: any size
+
+  // h1 >6 needs both
+  EXPECT_TRUE(blockedByCmd("add grp * d1 h1 >6", d1(1, 7)));
+  EXPECT_FALSE(blockedByCmd("add grp * d1 h1 >6", d1(1, 6)));
+  EXPECT_FALSE(blockedByCmd("add grp * d1 h1 >6", d1(2, 7)));
+
+  // with a first hop: a 2-byte rule prefix-matches 1-byte paths unless pinned with h2
+  EXPECT_TRUE(blockedByCmd("add c8f2 08 7d", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 1, 3)));
+  EXPECT_FALSE(blockedByCmd("add c8f2 08 7d h2", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 1, 3)));
+  EXPECT_TRUE(blockedByCmd("add c8f2 08 7d h2", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 2, 3)));
+
+  // hash size also applies to direct packets (the sender sets it either way)
+  EXPECT_TRUE(blockedByCmd("add * 08 7d h1", makePkt(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_TXT_MSG, 1, 2)));
+  EXPECT_FALSE(blockedByCmd("add * 08 7d h1", makePkt(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_TXT_MSG, 2, 2)));
+  EXPECT_TRUE(blockedByCmd("add type txt flood * h2", makePkt(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 2, 0)));
+}
+
+TEST(ForwardACLCli, ParserRefusals) {
   ForwardACL acl;
-  EXPECT_EQ(acl.loadDefaults("c8/08/7d,zz/08/7d"), -1);   // bad hex
+  // all-wildcard, with or without limits
+  EXPECT_EQ(addReply(acl, "add type * *"), "ERR: all-wildcard rule");
+  EXPECT_EQ(addReply(acl, "add type * * h1"), "ERR: all-wildcard rule");
+  EXPECT_EQ(addReply(acl, "add grp * * >3"), "ERR: all-wildcard rule");
+  EXPECT_EQ(addReply(acl, "add grp * * h1"), "ERR: all-wildcard rule");
+  EXPECT_EQ(addReply(acl, "add * * * h2 >3"), "ERR: all-wildcard rule");
+  // core traffic needs a hop or '>N'; a hash size alone doesn't count
+  for (const char* cmd : { "add type ack flood", "add type ack * h1", "add type advert flood", "add type path *",
+                           "add type trace direct h3", "add type * flood", "add type * direct h1" }) {
+    EXPECT_EQ(addReply(acl, cmd), "ERR: too broad, add a hop or >N") << cmd;
+  }
   EXPECT_EQ(acl.getCount(), 0);
-  EXPECT_FALSE(acl.isEnabled());
-  EXPECT_EQ(acl.loadDefaults("c8/08"), -1);               // missing field
-  EXPECT_EQ(acl.loadDefaults("c8/08/7d/11"), -1);         // extra field
-  EXPECT_EQ(acl.loadDefaults("*/*/*"), -1);               // all-wildcard
-  EXPECT_EQ(acl.loadDefaults("c8/08/7d,c8/08/7d"), -1);   // duplicate
-  EXPECT_EQ(acl.loadDefaults("c8f2aabb/08/7d"), -1);      // hop too long
-  EXPECT_EQ(acl.loadDefaults("c8/#"), -1);                // group rule missing channel
-  EXPECT_EQ(acl.loadDefaults("c8/#11/7d"), -1);           // group rule with extra field
-  EXPECT_EQ(acl.loadDefaults("*/#*"), -1);                // all-wildcard group rule
-  EXPECT_EQ(acl.loadDefaults("c8"), -1);                  // no fields
+  EXPECT_EQ(addReply(acl, "add type advert flood c8"), "OK: 1");
+  EXPECT_EQ(addReply(acl, "add type path flood * >2"), "OK: 2");
+  EXPECT_EQ(addReply(acl, "add type * * c8"), "OK: 3");
+  EXPECT_EQ(addReply(acl, "add type * * >3"), "OK: 4");
+  EXPECT_EQ(addReply(acl, "add type ack flood 0"), "OK: 5");
+  // bad payload type, route and limits
+  for (const char* cmd : { "add type 0x10 flood c8", "add type foo flood c8", "add type txt anyflood c8",
+                           "add type txt tflood c8", "add type 0x flood c8", "add type 1f flood c8" }) {
+    EXPECT_EQ(addReply(acl, cmd), "ERR: bad payload type or route") << cmd;
+  }
+  EXPECT_EQ(addReply(acl, "add type txt flood zz"), "ERR: bad hex");
+  const char* usage_type = "ERR: usage acl add type <payload> <route> [<hop>] [h1-3] [>N]";
+  for (const char* cmd : { "add type txt", "add type txt flood c8 h0", "add type txt flood c8 h4", "add type txt flood c8 h1 h1",
+                           "add type txt flood c8 >3 h1", "add type txt flood c8 >3 >4", "add type txt flood c8 >0",
+                           "add type txt flood c8 >64", "add type txt flood c8 >x", "add type txt flood c8 >-1",
+                           "add type txt flood c8 >03", "add type txt flood c8 > 3", "add type txt flood c8 h1 c8" }) {
+    EXPECT_EQ(addReply(acl, cmd), usage_type) << cmd;
+  }
+  EXPECT_EQ(addReply(acl, "add grp c8 d1 h1 >6 x"), "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
+  EXPECT_EQ(addReply(acl, "add c8 08 7d h5"), "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add type ...");
+  EXPECT_EQ(acl.getCount(), 5);
+  // limits are part of a rule's identity
+  EXPECT_EQ(addReply(acl, "add grp b5 d1"), "OK: 6");
+  EXPECT_EQ(addReply(acl, "add grp b5 d1 >6"), "OK: 7");
+  EXPECT_EQ(addReply(acl, "add grp b5 d1 h1 >6"), "OK: 8");
+  EXPECT_EQ(addReply(acl, "add grp B5 D1 H1 >6"), "ERR: duplicate");
+  EXPECT_EQ(addReply(acl, "add type txt flood c8 >63"), "OK: 9");
 }
 
-TEST(ForwardACL, LoadDefaultsGroupAndNewHops) {
+TEST(ForwardACLCli, DirectRouteWarning) {
   ForwardACL acl;
-  EXPECT_EQ(acl.loadDefaults("c8f2a1/08/7d,0/#11,c8/#*,0/*/*"), 4);
-  EXPECT_TRUE(acl.isEnabled());
+  EXPECT_EQ(addReply(acl, "add type txt direct"), "OK: 1 (warn: direct routes)");
+  EXPECT_EQ(addReply(acl, "add type txt *"), "OK: 2 (warn: direct routes)");
+  EXPECT_EQ(addReply(acl, "add type multi * h1"), "OK: 3 (warn: direct routes)");
+  EXPECT_EQ(addReply(acl, "add type txt * c8"), "OK: 4");          // a hop only matches floods
+  EXPECT_EQ(addReply(acl, "add type txt direct >2"), "OK: 5");     // '>N' only matches floods
+  EXPECT_EQ(addReply(acl, "add type txt flood"), "OK: 6");
+  EXPECT_EQ(addReply(acl, "add * 08 *"), "OK: 7");                 // DM rules: unchanged behaviour
+}
+
+TEST(ForwardACLCli, ListFormats) {
+  ForwardACL acl;
+  addReply(acl, "add grp * d1 h1 >6");
+  addReply(acl, "add c8 08 * h2");
+  addReply(acl, "add type txt flood * h1 >4");
+  addReply(acl, "add type 0x0c * c8");
   char reply[160];
   acl.handleCommand("list", reply);
-  EXPECT_STREQ(reply, "1:c8f2a1/08/7d h=0\n2:grp 0/#11 h=0\n3:grp c8/#* h=0\n4:0/*/* h=0");
-  Packet p = groupPacket();
-  EXPECT_TRUE(acl.shouldBlock(&p));   // rule 3: group via c8
-  EXPECT_EQ(acl.getHits(2), 1u);
+  EXPECT_STREQ(reply, "1:grp */#d1/h1/>6 h=0\n2:c8/08/*/h2 h=0\n3:type txt/flood/*/h1/>4 h=0\n4:type 0x0c/*/c8 h=0");
+  addReply(acl, "add type anonreq direct c8f2a1 h3 >63");
+  acl.handleCommand("list 2", reply);
+  EXPECT_STREQ(reply, "5:type anonreq/direct/c8f2a1/h3/>63 h=0\n(page 2/2)");
 }
 
-TEST(ForwardACL, SpecHashDetectsChangedList) {
-  const char* a = "c8/08/7d,c8/08/11,c8/7d/08,c8/11/08";
-  EXPECT_EQ(ForwardACL::specHash(a), ForwardACL::specHash("c8/08/7d,c8/08/11,c8/7d/08,c8/11/08"));
-  EXPECT_NE(ForwardACL::specHash(a), ForwardACL::specHash("c8/08/7d,c8/08/11,c8/7d/08"));
-  EXPECT_NE(ForwardACL::specHash(a), ForwardACL::specHash("c8/08/7d,c8/08/11,c8/7d/08,c8/11/09"));
+TEST(ForwardACLCli, ListPagingWithLongTypeRules) {
+  ForwardACL acl;
+  char reply[200];
+  const char* payloads[] = { "anonreq", "grpdata", "grptxt", "advert", "multi", "trace", "resp", "path" };
+  int n = 0;
+  for (int i = 0; n < FWD_ACL_MAX_ENTRIES; i++) {
+    char cmd[64];
+    sprintf(cmd, "add type %s %s %02x%02x%02x h%d >%d", payloads[i % 8], (i & 1) ? "direct" : "flood",
+            i, i, i, 1 + i % 3, 40 + i % 24);
+    ASSERT_TRUE(acl.handleCommand(cmd, reply)) << cmd << " -> " << reply;
+    n++;
+  }
+  int seen = 0, pages = 0;
+  for (int pg = 1; ; pg++) {
+    char cmd[16];
+    sprintf(cmd, "list %d", pg);
+    acl.handleCommand(cmd, reply);
+    if (strcmp(reply, "ERR: no such page") == 0) break;
+    pages++;
+    int lines = 1;
+    for (const char* c = reply; *c; c++) if (*c == '\n') lines++;
+    int entries = strstr(reply, "(page ") ? lines - 1 : lines;
+    seen += entries;
+    // +3 for a companion 'XX|' prefix, +9 per entry for "h=0" growing to "h=4294967295"
+    EXPECT_LT(strlen(reply) + 3 + 9 * entries, 160u) << reply;
+  }
+  EXPECT_EQ(seen, FWD_ACL_MAX_ENTRIES);
+  EXPECT_GT(pages, (FWD_ACL_MAX_ENTRIES + FWD_ACL_LIST_PAGE - 1) / FWD_ACL_LIST_PAGE);   // long lines -> fewer per page
+}
+
+TEST(ForwardACLFile, RoundTripLimitsOnEveryKind) {
+  ForwardACL acl;
+  char reply[160];
+  int n = 0;
+  for (int size = 0; size <= 3; size++) {
+    for (int hops : { 0, 1, 6, 63 }) {
+      std::string lim = (size ? " h" + std::to_string(size) : std::string()) + (hops ? " >" + std::to_string(hops) : std::string());
+      char hop[8];
+      sprintf(hop, "%02x", n);
+      ASSERT_TRUE(acl.handleCommand(("add " + std::string(hop) + " 08 7d" + lim).c_str(), reply)) << reply;
+      ASSERT_TRUE(acl.handleCommand(("add grp " + std::string(hop) + " d1" + lim).c_str(), reply)) << reply;
+      n++;
+    }
+  }
+  ASSERT_EQ(acl.getCount(), 32);
+  acl.handleCommand("clear", reply);
+  for (int i = 0; i < 16; i++) {
+    char cmd[64];
+    sprintf(cmd, "add type txt %s c8 h%d >%d", (i & 1) ? "direct" : "flood", 1 + i % 3, 1 + i * 4);
+    ASSERT_TRUE(acl.handleCommand(cmd, reply)) << reply;
+    sprintf(cmd, "add grp %02x d1 >%d", i, 63 - i);
+    ASSERT_TRUE(acl.handleCommand(cmd, reply)) << reply;
+  }
+  acl.handleCommand("on", reply);
+  uint8_t buf[ForwardACL::MAX_SERIALISED_SIZE];
+  size_t len = acl.serialise(buf, sizeof(buf));
+  ASSERT_EQ(len, ForwardACL::HEADER_SIZE + 32 * ForwardACL::ENTRY_SIZE);
+  EXPECT_EQ(buf[4], 3);
+  ForwardACL b;
+  ASSERT_TRUE(b.deserialise(buf, len));
+  EXPECT_TRUE(b.isEnabled());
+  for (int i = 0; i < 32; i++) {
+    EXPECT_EQ(memcmp(acl.getEntry(i), b.getEntry(i), sizeof(AclEntry)), 0) << i;
+  }
+  uint8_t again[ForwardACL::MAX_SERIALISED_SIZE];
+  ASSERT_EQ(b.serialise(again, sizeof(again)), len);
+  EXPECT_EQ(memcmp(buf, again, len), 0);
+}
+
+TEST(ForwardACLFile, OldFilesAreDropped) {
+  // v1 and v2 files from earlier builds are not migrated: the ACL starts empty and off
+  const uint8_t v1[] = { 'F', 'A', 'C', 'L', 1, 1, 1, 0xc8, 0x00, 1, 0x08, 0x7d, 0 };
+  const uint8_t v2[] = { 'F', 'A', 'C', 'L', 2, 1, 1, 0xc8, 0x00, 0x00, 1, ACL_KIND_DM, 0x08, 0x7d, 0 };
+  for (auto& f : { std::vector<uint8_t>(v1, v1 + sizeof(v1)), std::vector<uint8_t>(v2, v2 + sizeof(v2)) }) {
+    ForwardACL acl;
+    EXPECT_FALSE(acl.deserialise(f.data(), f.size()));
+    EXPECT_EQ(acl.getCount(), 0);
+    EXPECT_FALSE(acl.isEnabled());
+  }
+  // a v3 file with a too-broad or all-wildcard type rule is rejected too
+  const uint8_t broad[] = { 'F', 'A', 'C', 'L', 3, 1, 1, 0, 0, 0, 0, ACL_KIND_TYPE, PAYLOAD_TYPE_ACK, ACL_ROUTE_FLOOD, 0, 0x40 };
+  const uint8_t wild[]  = { 'F', 'A', 'C', 'L', 3, 1, 1, 0, 0, 0, 0, ACL_KIND_TYPE, 0, 0, ACL_FLAG_SRC_ANY | ACL_FLAG_DST_ANY, 0x40 };
+  const uint8_t route[] = { 'F', 'A', 'C', 'L', 3, 1, 1, 0xc8, 0, 0, 1, ACL_KIND_TYPE, PAYLOAD_TYPE_TXT_MSG, 2, 0, 0 };
+  for (auto& f : { std::vector<uint8_t>(broad, broad + sizeof(broad)), std::vector<uint8_t>(wild, wild + sizeof(wild)),
+                   std::vector<uint8_t>(route, route + sizeof(route)) }) {
+    ForwardACL acl;
+    EXPECT_FALSE(acl.deserialise(f.data(), f.size()));
+    EXPECT_EQ(acl.getCount(), 0);
+  }
 }
 
 int main(int argc, char** argv) {

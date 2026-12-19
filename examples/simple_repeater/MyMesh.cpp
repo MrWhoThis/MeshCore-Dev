@@ -384,50 +384,14 @@ mesh::Packet *MyMesh::createSelfAdvert() {
 }
 
 void MyMesh::loadForwardACL() {
+  // Older builds could bake a rule list in with FWD_ACL_DEFAULTS and left a fingerprint file;
+  // that option is gone, so drop the leftover file.
+  if (_fs->exists(FWD_ACL_LEGACY_DEFAULTS_FILE)) _fs->remove(FWD_ACL_LEGACY_DEFAULTS_FILE);
+
+  if (!_fs->exists(FWD_ACL_FILE)) return;
   uint8_t buf[ForwardACL::MAX_SERIALISED_SIZE + 1];  // +1 to detect an oversized file
   size_t len = 0;
-#ifdef FWD_ACL_DEFAULTS
-  // Apply the build-time rule list whenever this firmware's list differs from the one last
-  // applied (first boot, or a flash with a new list). This overwrites the saved ACL once;
-  // CLI edits made afterwards persist until firmware with a different list is flashed.
-  {
-    uint32_t want = ForwardACL::specHash(FWD_ACL_DEFAULTS);
-    uint32_t have = 0;
-    bool have_ok = false;
-    if (_fs->exists(FWD_ACL_DEFAULTS_FILE)) {
-  #if defined(RP2040_PLATFORM)
-      File f = _fs->open(FWD_ACL_DEFAULTS_FILE, "r");
-  #else
-      File f = _fs->open(FWD_ACL_DEFAULTS_FILE);
-  #endif
-      if (f) {
-        have_ok = f.read((uint8_t *)&have, sizeof(have)) == sizeof(have);
-        f.close();
-      }
-    }
-    if (!have_ok || have != want) {
-      if (fwd_acl.loadDefaults(FWD_ACL_DEFAULTS) >= 0) {
-        if (!saveForwardACL()) return;   // use defaults now, retry the save on next boot
-  #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
-        _fs->remove(FWD_ACL_DEFAULTS_FILE);
-        File f = _fs->open(FWD_ACL_DEFAULTS_FILE, FILE_O_WRITE);
-  #elif defined(RP2040_PLATFORM)
-        File f = _fs->open(FWD_ACL_DEFAULTS_FILE, "w");
-  #else
-        File f = _fs->open(FWD_ACL_DEFAULTS_FILE, "w", true);
-  #endif
-        if (f) {
-          f.write((uint8_t *)&want, sizeof(want));
-          f.close();
-        }
-        return;
-      }
-      MESH_DEBUG_PRINTLN("loadForwardACL: invalid FWD_ACL_DEFAULTS, keeping saved ACL");
-      fwd_acl.reset();   // fall through and load whatever is saved
-    }
-  }
-#endif
-  if (!_fs->exists(FWD_ACL_FILE)) return;
+  bool opened = false;
   {
 #if defined(RP2040_PLATFORM)
     File f = _fs->open(FWD_ACL_FILE, "r");
@@ -435,12 +399,16 @@ void MyMesh::loadForwardACL() {
     File f = _fs->open(FWD_ACL_FILE);
 #endif
     if (f) {
+      opened = true;
       len = f.read(buf, sizeof(buf));
       f.close();
     }
   }
-  if (len > 0 && !fwd_acl.deserialise(buf, len)) {
-    MESH_DEBUG_PRINTLN("loadForwardACL: invalid file, starting with empty, disabled ACL");
+  if (!opened) return;   // leave the file alone if it couldn't be read this time
+  if (!fwd_acl.deserialise(buf, len)) {
+    // older (v1/v2) rule files are not migrated: start with an empty, disabled ACL
+    MESH_DEBUG_PRINTLN("loadForwardACL: old or invalid file, starting with empty, disabled ACL");
+    _fs->remove(FWD_ACL_FILE);
   }
 }
 
