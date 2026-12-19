@@ -4,49 +4,86 @@
 #include <stdlib.h>
 
 static const uint8_t FWD_ACL_MAGIC[4] = { 'F', 'A', 'C', 'L' };
-#define FWD_ACL_FILE_VERSION     2
-#define FWD_ACL_FILE_VERSION_V1  1
+#define FWD_ACL_FILE_VERSION     3
 
+// payload type names for type rules, indexed by PAYLOAD_TYPE_* (NULL = no name, shown as hex)
+static const char* const PAYLOAD_NAMES[16] = {
+  "req", "resp", "txt", "ack", "advert", "grptxt", "grpdata", "anonreq",
+  "path", "trace", "multi", "ctrl", NULL, NULL, NULL, "raw",
+};
+
+static bool isNoHop(const AclEntry& e) {   // hop '*' (neither a hash nor zero-hop)
+  return e.hop_len == 0 && !(e.flags & ACL_FLAG_HOP_ZERO);
+}
+
+// A rule that matches (nearly) everything of its kind. Refused whatever hash size it carries.
+// DM and group rules need a hop, src or dst/channel; type rules need a payload, route, hop or '>N'.
 static bool isWildcardAll(const AclEntry& e) {
-  return e.hop_len == 0 && !(e.flags & ACL_FLAG_HOP_ZERO)
-      && (e.flags & ACL_FLAG_SRC_ANY) && (e.flags & ACL_FLAG_DST_ANY);
+  if (!isNoHop(e) || !(e.flags & ACL_FLAG_SRC_ANY) || !(e.flags & ACL_FLAG_DST_ANY)) return false;
+  if (e.kind == ACL_KIND_TYPE) return e.minHops() == 0;
+  return true;
+}
+
+// Type rules on traffic every node relies on (acks, returned paths, adverts, traces, or every
+// payload type) must be narrowed by a first hop or '>N'. A hash size alone doesn't count.
+static bool isTooBroad(const AclEntry& e) {
+  if (e.kind != ACL_KIND_TYPE) return false;
+  if (!isNoHop(e) || e.minHops() > 0) return false;
+  if (e.flags & ACL_FLAG_SRC_ANY) return true;
+  return e.src == PAYLOAD_TYPE_ACK || e.src == PAYLOAD_TYPE_PATH
+      || e.src == PAYLOAD_TYPE_ADVERT || e.src == PAYLOAD_TYPE_TRACE;
 }
 
 static bool isValidEntry(const AclEntry& e) {
   if (e.hop_len > FWD_ACL_MAX_HOP_LEN) return false;
   if (e.flags & ~(ACL_FLAG_SRC_ANY | ACL_FLAG_DST_ANY | ACL_FLAG_HOP_ZERO)) return false;
   if ((e.flags & ACL_FLAG_HOP_ZERO) && e.hop_len != 0) return false;
-  if (e.kind != ACL_KIND_DM && e.kind != ACL_KIND_GRP) return false;
   if (e.kind == ACL_KIND_GRP && !(e.flags & ACL_FLAG_SRC_ANY)) return false;   // group packets carry no src
-  return !isWildcardAll(e);
+  if (e.kind == ACL_KIND_TYPE) {
+    if (!(e.flags & ACL_FLAG_SRC_ANY) && e.src > PH_TYPE_MASK) return false;
+    if (!(e.flags & ACL_FLAG_DST_ANY) && e.dst != ACL_ROUTE_FLOOD && e.dst != ACL_ROUTE_DIRECT) return false;
+  } else if (e.kind != ACL_KIND_DM && e.kind != ACL_KIND_GRP) {
+    return false;
+  }
+  return !isWildcardAll(e) && !isTooBroad(e);
 }
 
 bool aclMatches(const AclEntry& e, const mesh::Packet* pkt) {
-  // DM kinds: cleartext dest/src hashes at payload[0] / payload[1]
-  // GRP kind: cleartext channel hash at payload[0], sender is encrypted
-  uint8_t min_len;
-  switch (pkt->getPayloadType()) {
-    case PAYLOAD_TYPE_REQ:
-    case PAYLOAD_TYPE_RESPONSE:
-    case PAYLOAD_TYPE_TXT_MSG:
-    case PAYLOAD_TYPE_PATH:
-      if (e.kind != ACL_KIND_DM) return false;
-      min_len = 2;
-      break;
-    case PAYLOAD_TYPE_GRP_TXT:
-    case PAYLOAD_TYPE_GRP_DATA:
-      if (e.kind != ACL_KIND_GRP) return false;
-      min_len = 1;
-      break;
-    default:
-      return false;
-  }
-  if (pkt->getPayloadVer() != PAYLOAD_VER_1) return false;   // future versions may change hash layout
-  if (pkt->payload_len < min_len) return false;
   if (isWildcardAll(e)) return false;   // never block everything (defensive, CLI rejects these)
 
-  if (!(e.flags & ACL_FLAG_DST_ANY) && pkt->payload[0] != e.dst) return false;
-  if (!(e.flags & ACL_FLAG_SRC_ANY) && pkt->payload[1] != e.src) return false;
+  if (e.kind == ACL_KIND_TYPE) {
+    // only header fields: payload type and route
+    if (!(e.flags & ACL_FLAG_SRC_ANY) && pkt->getPayloadType() != e.src) return false;
+    if (!(e.flags & ACL_FLAG_DST_ANY)) {
+      if (e.dst == ACL_ROUTE_FLOOD && !pkt->isRouteFlood()) return false;
+      if (e.dst == ACL_ROUTE_DIRECT && !pkt->isRouteDirect()) return false;
+    }
+  } else {
+    // DM kinds: cleartext dest/src hashes at payload[0] / payload[1]
+    // GRP kind: cleartext channel hash at payload[0], sender is encrypted
+    uint8_t min_len;
+    switch (pkt->getPayloadType()) {
+      case PAYLOAD_TYPE_REQ:
+      case PAYLOAD_TYPE_RESPONSE:
+      case PAYLOAD_TYPE_TXT_MSG:
+      case PAYLOAD_TYPE_PATH:
+        if (e.kind != ACL_KIND_DM) return false;
+        min_len = 2;
+        break;
+      case PAYLOAD_TYPE_GRP_TXT:
+      case PAYLOAD_TYPE_GRP_DATA:
+        if (e.kind != ACL_KIND_GRP) return false;
+        min_len = 1;
+        break;
+      default:
+        return false;
+    }
+    if (pkt->getPayloadVer() != PAYLOAD_VER_1) return false;   // future versions may change hash layout
+    if (pkt->payload_len < min_len) return false;
+
+    if (!(e.flags & ACL_FLAG_DST_ANY) && pkt->payload[0] != e.dst) return false;
+    if (!(e.flags & ACL_FLAG_SRC_ANY) && pkt->payload[1] != e.src) return false;
+  }
 
   if (e.flags & ACL_FLAG_HOP_ZERO) {
     // heard straight from the originator: flood packet nobody has relayed yet
@@ -59,9 +96,19 @@ bool aclMatches(const AclEntry& e, const mesh::Packet* pkt) {
     // The originator chooses the path hash size (1..3 bytes), so compare the overlapping prefix.
     // A longer rule therefore still matches when the sender drops to a smaller hash size
     // (it can't be evaded that way), at the cost of also matching other nodes sharing that prefix.
+    // A hash size condition (h1..h3) pins the rule to one size.
     uint8_t n = pkt->getPathHashSize();
     if (e.hop_len < n) n = e.hop_len;
     if (memcmp(pkt->path, e.hop, n) != 0) return false;   // prefix match on the first path entry
+  }
+
+  // hash size: set by the sender for flood and direct packets alike (top 2 bits of path_len)
+  if (e.hashSize() != 0 && pkt->getPathHashSize() != e.hashSize()) return false;
+
+  // minimum hops: flood packets that have been relayed MORE than this many times
+  if (e.minHops() > 0) {
+    if (!pkt->isRouteFlood()) return false;
+    if (pkt->getPathHashCount() <= e.minHops()) return false;
   }
   return true;
 }
@@ -99,7 +146,7 @@ bool ForwardACL::shouldBlock(const mesh::Packet* pkt) {
 }
 
 static bool sameEntry(const AclEntry& a, const AclEntry& b) {
-  if (a.kind != b.kind || a.hop_len != b.hop_len || a.flags != b.flags) return false;
+  if (a.kind != b.kind || a.hop_len != b.hop_len || a.flags != b.flags || a.limits != b.limits) return false;
   if (a.hop_len > 0 && memcmp(a.hop, b.hop, a.hop_len) != 0) return false;
   if (!(a.flags & ACL_FLAG_SRC_ANY) && a.src != b.src) return false;
   if (!(a.flags & ACL_FLAG_DST_ANY) && a.dst != b.dst) return false;
@@ -107,7 +154,7 @@ static bool sameEntry(const AclEntry& a, const AclEntry& b) {
 }
 
 int ForwardACL::add(const AclEntry& e) {
-  if (!isValidEntry(e)) return ADD_ERR_INVALID;
+  if (!isValidEntry(e)) return (isTooBroad(e) && !isWildcardAll(e)) ? ADD_ERR_TOO_BROAD : ADD_ERR_INVALID;
   for (int i = 0; i < _count; i++) {
     if (sameEntry(_entries[i], e)) return ADD_ERR_DUPLICATE;
   }
@@ -147,6 +194,7 @@ size_t ForwardACL::serialise(uint8_t* buf, size_t buf_len) const {
     *p++ = e.src;
     *p++ = e.dst;
     *p++ = e.flags;
+    *p++ = e.limits;
   }
   return len;
 }
@@ -155,14 +203,11 @@ bool ForwardACL::deserialise(const uint8_t* buf, size_t len) {
   reset();
   if (buf == NULL || len < HEADER_SIZE) return false;
   if (memcmp(buf, FWD_ACL_MAGIC, 4) != 0) return false;
-  uint8_t version = buf[4];
-  if (version != FWD_ACL_FILE_VERSION && version != FWD_ACL_FILE_VERSION_V1) return false;
-  bool v1 = version == FWD_ACL_FILE_VERSION_V1;
-  size_t entry_size = v1 ? ENTRY_SIZE_V1 : ENTRY_SIZE;
+  if (buf[4] != FWD_ACL_FILE_VERSION) return false;   // older files are dropped, not migrated
   uint8_t enabled = buf[5];
   uint8_t count = buf[6];
   if (enabled > 1 || count > FWD_ACL_MAX_ENTRIES) return false;
-  if (len != HEADER_SIZE + entry_size * (size_t)count) return false;
+  if (len != HEADER_SIZE + ENTRY_SIZE * (size_t)count) return false;
 
   const uint8_t* p = &buf[HEADER_SIZE];
   for (int i = 0; i < count; i++) {
@@ -170,14 +215,13 @@ bool ForwardACL::deserialise(const uint8_t* buf, size_t len) {
     memset(&e, 0, sizeof(e));
     e.hop[0] = *p++;
     e.hop[1] = *p++;
-    if (!v1) e.hop[2] = *p++;
+    e.hop[2] = *p++;
     e.hop_len = *p++;
-    e.kind = v1 ? ACL_KIND_DM : *p++;
+    e.kind = *p++;
     e.src = *p++;
     e.dst = *p++;
     e.flags = *p++;
-    // v1 only knew 1..2 byte hops and the src/dst wildcard flags
-    if (v1 && (e.hop_len > 2 || (e.flags & ~(ACL_FLAG_SRC_ANY | ACL_FLAG_DST_ANY)))) { reset(); return false; }
+    e.limits = *p++;
     if (!isValidEntry(e)) { reset(); return false; }
     // canonicalise: zero bytes that have no meaning for this entry, so they're never written back
     for (int k = e.hop_len; k < FWD_ACL_MAX_HOP_LEN; k++) e.hop[k] = 0;
@@ -206,6 +250,16 @@ static bool parseHexExact(const char* s, uint8_t* dest, int n) {
     dest[i] = (uint8_t)((hi << 4) | lo);
   }
   return true;
+}
+
+static bool equalsIgnoreCase(const char* a, const char* b) {
+  for (; *a && *b; a++, b++) {
+    char ca = *a, cb = *b;
+    if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+    if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+    if (ca != cb) return false;
+  }
+  return *a == 0 && *b == 0;
 }
 
 // '*' = any, '0' = zero hops (straight from originator), or 1..3 bytes of hex
@@ -248,49 +302,80 @@ bool ForwardACL::parseEntry(const char* hop, const char* src, const char* dst, A
   return true;
 }
 
-int ForwardACL::loadDefaults(const char* spec) {
-  reset();
-  if (spec == NULL) return -1;
-  const char* p = spec;
-  while (*p) {
-    while (*p == ',' || *p == ';' || *p == ' ') p++;
-    if (*p == 0) break;
-    char tok[16];
-    int n = 0;
-    while (*p && *p != ',' && *p != ';' && *p != ' ') {
-      if (n >= (int)sizeof(tok) - 1) { reset(); return -1; }
-      tok[n++] = *p++;
-    }
-    tok[n] = 0;
-    char* s1 = strchr(tok, '/');
-    if (s1 == NULL) { reset(); return -1; }
-    AclEntry e;
-    if (s1[1] == '#') {   // group rule: hop/#chan
-      if (strchr(s1 + 1, '/') != NULL) { reset(); return -1; }
-      *s1 = 0;
-      if (!parseGroupEntry(tok, s1 + 2, e) || add(e) < 0) { reset(); return -1; }
-    } else {              // DM rule: hop/src/dst
-      char* s2 = strchr(s1 + 1, '/');
-      if (s2 == NULL || strchr(s2 + 1, '/') != NULL) { reset(); return -1; }
-      *s1 = 0; *s2 = 0;
-      if (!parseEntry(tok, s1 + 1, s2 + 1, e) || add(e) < 0) { reset(); return -1; }
+// payload name, "0xN" / "0xNN", or two hex digits; value 0..15
+static bool parsePayloadType(const char* s, uint8_t& out) {
+  for (int i = 0; i < 16; i++) {
+    if (PAYLOAD_NAMES[i] && equalsIgnoreCase(s, PAYLOAD_NAMES[i])) { out = (uint8_t)i; return true; }
+  }
+  const char* hex = s;
+  if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+    hex = s + 2;
+    if (strlen(hex) == 1) {
+      int v = hexNibble(hex[0]);
+      if (v < 0) return false;
+      out = (uint8_t)v;
+      return true;
     }
   }
-  _enabled = _count > 0;
-  return _count;
+  uint8_t v;
+  if (!parseHexExact(hex, &v, 1) || v > PH_TYPE_MASK) return false;
+  out = v;
+  return true;
 }
 
-uint32_t ForwardACL::specHash(const char* spec) {
-  uint32_t h = 2166136261u;
-  for (const char* p = spec; p && *p; p++) {
-    h ^= (uint8_t)*p;
-    h *= 16777619u;
+bool ForwardACL::parseTypeEntry(const char* payload, const char* route, const char* hop, AclEntry& out) {
+  memset(&out, 0, sizeof(out));
+  out.kind = ACL_KIND_TYPE;
+  if (strcmp(payload, "*") == 0) {
+    out.flags |= ACL_FLAG_SRC_ANY;
+  } else if (!parsePayloadType(payload, out.src)) {
+    return false;
   }
-  return h;
+  if (strcmp(route, "*") == 0) {
+    out.flags |= ACL_FLAG_DST_ANY;
+  } else if (equalsIgnoreCase(route, "flood")) {
+    out.dst = ACL_ROUTE_FLOOD;
+  } else if (equalsIgnoreCase(route, "direct")) {
+    out.dst = ACL_ROUTE_DIRECT;
+  } else {
+    return false;
+  }
+  return hop == NULL || parseHop(hop, out);
 }
 
-void ForwardACL::formatEntry(const AclEntry& e, char* dest) {
-  char hop[2 * FWD_ACL_MAX_HOP_LEN + 1], src[3], dst[3];
+static bool isHashSizeToken(const char* s) {
+  return (s[0] | 0x20) == 'h' && s[1] >= '1' && s[1] <= '3' && s[2] == 0;
+}
+
+static bool isMinHopsToken(const char* s) {
+  return s[0] == '>';
+}
+
+bool ForwardACL::parseLimits(char* const* argv, int argc, AclEntry& out) {
+  int i = 0;
+  if (i < argc && isHashSizeToken(argv[i])) {
+    out.limits |= (uint8_t)((argv[i][1] - '0') << ACL_LIMIT_SIZE_SHIFT);
+    i++;
+  }
+  if (i < argc && isMinHopsToken(argv[i])) {
+    const char* num = argv[i] + 1;
+    if (*num < '1' || *num > '9') return false;   // digits only, no sign, no leading zero
+    char* end;
+    long n = strtol(num, &end, 10);
+    if (*end != 0 || n < 1 || n > ACL_LIMIT_HOPS_MASK) return false;
+    out.limits |= (uint8_t)n;
+    i++;
+  }
+  return i == argc;   // anything else (unknown, repeated or out of order) is an error
+}
+
+bool ForwardACL::matchesDirectRoutes(const AclEntry& e) {
+  if (e.kind != ACL_KIND_TYPE) return false;
+  if (!(e.flags & ACL_FLAG_DST_ANY) && e.dst == ACL_ROUTE_FLOOD) return false;
+  return isNoHop(e) && e.minHops() == 0;   // hop and '>N' only ever match floods
+}
+
+static void formatHop(const AclEntry& e, char* hop) {
   if (e.flags & ACL_FLAG_HOP_ZERO) {
     strcpy(hop, "0");
   } else if (e.hop_len == 0) {
@@ -299,13 +384,69 @@ void ForwardACL::formatEntry(const AclEntry& e, char* dest) {
     char* hp = hop;
     for (int i = 0; i < e.hop_len && i < FWD_ACL_MAX_HOP_LEN; i++) hp += sprintf(hp, "%02x", e.hop[i]);
   }
-  if (e.flags & ACL_FLAG_SRC_ANY) strcpy(src, "*"); else sprintf(src, "%02x", e.src);
-  if (e.flags & ACL_FLAG_DST_ANY) strcpy(dst, "*"); else sprintf(dst, "%02x", e.dst);
-  if (e.kind == ACL_KIND_GRP) {
-    sprintf(dest, "grp %s/#%s", hop, dst);
+}
+
+void ForwardACL::formatEntry(const AclEntry& e, char* dest) {
+  char hop[2 * FWD_ACL_MAX_HOP_LEN + 1], src[8], dst[8];
+  formatHop(e, hop);
+  char* d = dest;
+  if (e.kind == ACL_KIND_TYPE) {
+    if (e.flags & ACL_FLAG_SRC_ANY) strcpy(src, "*");
+    else if (e.src < 16 && PAYLOAD_NAMES[e.src]) strcpy(src, PAYLOAD_NAMES[e.src]);
+    else sprintf(src, "0x%02x", e.src);
+    const char* route = (e.flags & ACL_FLAG_DST_ANY) ? "*" : (e.dst == ACL_ROUTE_DIRECT ? "direct" : "flood");
+    d += sprintf(d, "type %s/%s/%s", src, route, hop);
   } else {
-    sprintf(dest, "%s/%s/%s", hop, src, dst);
+    if (e.flags & ACL_FLAG_SRC_ANY) strcpy(src, "*"); else sprintf(src, "%02x", e.src);
+    if (e.flags & ACL_FLAG_DST_ANY) strcpy(dst, "*"); else sprintf(dst, "%02x", e.dst);
+    if (e.kind == ACL_KIND_GRP) {
+      d += sprintf(d, "grp %s/#%s", hop, dst);
+    } else {
+      d += sprintf(d, "%s/%s/%s", hop, src, dst);
+    }
   }
+  if (e.hashSize()) d += sprintf(d, "/h%d", e.hashSize());
+  if (e.minHops()) sprintf(d, "/>%d", e.minHops());
+}
+
+// ---- 'acl list' paging ----
+// Lines are sized for the widest hit counter, so page boundaries don't move as hits grow.
+#define LIST_HITS_MAX     13   // " h=4294967295"
+#define LIST_INDEX_MAX    3    // "32:"
+#define LIST_FOOTER_MAX   13   // "\n(page 32/32)"
+#define LIST_PREFIX_MAX   3    // room for a companion app's 'XX|' prefix
+#define LIST_BUDGET       (FWD_ACL_REPLY_MAX - 1 - LIST_PREFIX_MAX - LIST_FOOTER_MAX)
+
+static int lineMax(const AclEntry& e) {
+  char ent[ForwardACL::FORMAT_MAX];
+  ForwardACL::formatEntry(e, ent);
+  return LIST_INDEX_MAX + (int)strlen(ent) + LIST_HITS_MAX;
+}
+
+int ForwardACL::pageEnd(int start) const {
+  int used = 0, i = start;
+  while (i < _count && i - start < FWD_ACL_LIST_PAGE) {
+    int need = lineMax(_entries[i]) + (i > start ? 1 : 0);   // +1 for the newline before it
+    if (i > start && used + need > LIST_BUDGET) break;
+    used += need;
+    i++;
+  }
+  return i;
+}
+
+int ForwardACL::pageStart(int page) const {
+  int start = 0;
+  for (int pg = 1; start < _count; pg++) {
+    if (pg == page) return start;
+    start = pageEnd(start);
+  }
+  return -1;
+}
+
+int ForwardACL::pageCount() const {
+  int pages = 0;
+  for (int start = 0; start < _count; start = pageEnd(start)) pages++;
+  return pages;
 }
 
 // splits 'buf' in place on spaces, returns number of tokens
@@ -325,7 +466,19 @@ static int tokenise(char* buf, char* argv[], int max_args) {
 }
 
 static bool isGrpKeyword(const char* s) {   // case-insensitive "grp"
-  return (s[0] | 0x20) == 'g' && (s[1] | 0x20) == 'r' && (s[2] | 0x20) == 'p' && s[3] == 0;
+  return equalsIgnoreCase(s, "grp");
+}
+
+static bool isTypeKeyword(const char* s) {  // case-insensitive "type"
+  return equalsIgnoreCase(s, "type");
+}
+
+#define USAGE_DM   "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add type ..."
+#define USAGE_GRP  "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]"
+#define USAGE_TYPE "ERR: usage acl add type <payload> <route> [<hop>] [h1-3] [>N]"
+
+static bool isLimitToken(const char* s) {
+  return isHashSizeToken(s) || isMinHopsToken(s);
 }
 
 bool ForwardACL::handleCommand(const char* args, char* reply) {
@@ -336,8 +489,8 @@ bool ForwardACL::handleCommand(const char* args, char* reply) {
     return false;
   }
   strcpy(buf, args);
-  char* argv[5];
-  int argc = tokenise(buf, argv, 5);
+  char* argv[7];
+  int argc = tokenise(buf, argv, 7);
 
   if (argc <= 0) {
     strcpy(reply, "ERR: usage acl add|del|list|clear|on|off|status|reset");
@@ -347,18 +500,32 @@ bool ForwardACL::handleCommand(const char* args, char* reply) {
 
   if (strcmp(cmd, "add") == 0) {
     AclEntry e;
-    if (argc >= 2 && isGrpKeyword(argv[1])) {
-      if (argc != 4) { strcpy(reply, "ERR: usage acl add grp <hop> <chan>"); return false; }
+    if (argc >= 2 && isTypeKeyword(argv[1])) {
+      // add type <payload> <route> [<hop>] [hN] [>N]
+      if (argc < 4) { strcpy(reply, USAGE_TYPE); return false; }
+      int next = 4;
+      const char* hop = NULL;
+      if (argc > 4 && !isLimitToken(argv[4])) { hop = argv[4]; next = 5; }
+      if (!parseTypeEntry(argv[2], argv[3], NULL, e)) { strcpy(reply, "ERR: bad payload type or route"); return false; }
+      if (hop != NULL && !parseHop(hop, e)) { strcpy(reply, "ERR: bad hex"); return false; }
+      if (!parseLimits(&argv[next], argc - next, e)) { strcpy(reply, USAGE_TYPE); return false; }
+    } else if (argc >= 2 && isGrpKeyword(argv[1])) {
+      // add grp <hop> <chan> [hN] [>N]
+      if (argc < 4) { strcpy(reply, USAGE_GRP); return false; }
       if (!parseGroupEntry(argv[2], argv[3], e)) { strcpy(reply, "ERR: bad hex"); return false; }
+      if (!parseLimits(&argv[4], argc - 4, e)) { strcpy(reply, USAGE_GRP); return false; }
     } else {
-      if (argc != 4) { strcpy(reply, "ERR: usage acl add <hop> <src> <dst> | add grp <hop> <chan>"); return false; }
+      // add <hop> <src> <dst> [hN] [>N]
+      if (argc < 4) { strcpy(reply, USAGE_DM); return false; }
       if (!parseEntry(argv[1], argv[2], argv[3], e)) { strcpy(reply, "ERR: bad hex"); return false; }
+      if (!parseLimits(&argv[4], argc - 4, e)) { strcpy(reply, USAGE_DM); return false; }
     }
     int r = add(e);
     if (r == ADD_ERR_INVALID) { strcpy(reply, "ERR: all-wildcard rule"); return false; }
+    if (r == ADD_ERR_TOO_BROAD) { strcpy(reply, "ERR: too broad, add a hop or >N"); return false; }
     if (r == ADD_ERR_DUPLICATE) { strcpy(reply, "ERR: duplicate"); return false; }
     if (r == ADD_ERR_FULL) { strcpy(reply, "ERR: full"); return false; }
-    sprintf(reply, "OK: %d", r);
+    sprintf(reply, "OK: %d%s", r, matchesDirectRoutes(e) ? " (warn: direct routes)" : "");
     return true;
   }
   if (strcmp(cmd, "del") == 0) {
@@ -371,7 +538,7 @@ bool ForwardACL::handleCommand(const char* args, char* reply) {
   }
   if (strcmp(cmd, "list") == 0) {
     if (argc > 2) { strcpy(reply, "ERR: usage acl list [page]"); return false; }
-    int pages = (_count + FWD_ACL_LIST_PAGE - 1) / FWD_ACL_LIST_PAGE;
+    int pages = pageCount();
     long page = 1;
     if (argc == 2) {
       char* end;
@@ -383,13 +550,11 @@ bool ForwardACL::handleCommand(const char* args, char* reply) {
     }
     if (_count == 0) { strcpy(reply, "(empty)"); return false; }
     char* dp = reply;
-    int start = (page - 1) * FWD_ACL_LIST_PAGE;
-    int end = start + FWD_ACL_LIST_PAGE;
-    if (end > _count) end = _count;
+    int start = pageStart((int)page);
+    int end = pageEnd(start);
     for (int i = start; i < end; i++) {
       char ent[FORMAT_MAX];
       formatEntry(_entries[i], ent);
-      // worst case per line: "32:grp c8f2a1/#11 h=4294967295\n" = 31 chars; 4 per page + footer < 160
       dp += sprintf(dp, "%s%d:%s h=%lu", i > start ? "\n" : "", i + 1, ent, (unsigned long)_hits[i]);
     }
     if (pages > 1) sprintf(dp, "\n(page %ld/%d)", page, pages);
