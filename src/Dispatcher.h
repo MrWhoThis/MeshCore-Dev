@@ -110,6 +110,7 @@ typedef uint32_t  DispatcherAction;
 #define ERR_EVENT_FULL              (1 << 0)
 #define ERR_EVENT_CAD_TIMEOUT       (1 << 1)
 #define ERR_EVENT_STARTRX_TIMEOUT   (1 << 2)
+#define ERR_EVENT_WATCHDOG_RESET    (1 << 3)
 
 /**
  * \brief  The low-level task that manages detecting incoming Packets, and the queueing

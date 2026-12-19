@@ -1,5 +1,7 @@
 #include "ClientACL.h"
 
+#define ACL_TMP_FILE "/s_contacts.tmp"
+
 static File openWrite(FILESYSTEM* _fs, const char* filename) {
   #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
     _fs->remove(filename);
@@ -14,11 +16,16 @@ static File openWrite(FILESYSTEM* _fs, const char* filename) {
 void ClientACL::load(FILESYSTEM* fs, const mesh::LocalIdentity& self_id) {
   _fs = fs;
   num_clients = 0;
-  if (_fs->exists("/s_contacts")) {
+  const char* acl_file = "/s_contacts";
+#if defined(NRF52_PLATFORM)
+  // power-loss safe save: a complete temp file may exist without the main file
+  if (!_fs->exists(acl_file) && _fs->exists(ACL_TMP_FILE)) acl_file = ACL_TMP_FILE;
+#endif
+  if (_fs->exists(acl_file)) {
   #if defined(RP2040_PLATFORM)
-    File file = _fs->open("/s_contacts", "r");
+    File file = _fs->open(acl_file, "r");
   #else
-    File file = _fs->open("/s_contacts");
+    File file = _fs->open(acl_file);
   #endif
     if (file) {
       bool full = false;
@@ -54,8 +61,15 @@ void ClientACL::load(FILESYSTEM* fs, const mesh::LocalIdentity& self_id) {
 
 void ClientACL::save(FILESYSTEM* fs, bool (*filter)(ClientInfo*)) {
   _fs = fs;
+#if defined(NRF52_PLATFORM)
+  // Write to a temp file, then rename over the real one. The old delete-then-write
+  // lost every saved admin if power failed (or browned out) mid-save.
+  File file = openWrite(_fs, ACL_TMP_FILE);
+#else
   File file = openWrite(_fs, "/s_contacts");
+#endif
   if (file) {
+    bool all_ok = true;
     uint8_t unused[2];
     memset(unused, 0, sizeof(unused));
 
@@ -71,9 +85,18 @@ void ClientACL::save(FILESYSTEM* fs, bool (*filter)(ClientInfo*)) {
       success = success && (file.write(c->out_path, 64) == 64);
       success = success && (file.write(c->shared_secret, PUB_KEY_SIZE) == PUB_KEY_SIZE);
 
-      if (!success) break; // write failed
+      if (!success) { all_ok = false; break; } // write failed
     }
     file.close();
+#if defined(NRF52_PLATFORM)
+    if (all_ok) {
+      _fs->rename(ACL_TMP_FILE, "/s_contacts");   // littlefs replaces the destination atomically
+    } else {
+      _fs->remove(ACL_TMP_FILE);   // keep the previous good file
+    }
+#else
+    (void)all_ok;
+#endif
   }
 }
 
@@ -81,6 +104,9 @@ bool ClientACL::clear() {
   if (!_fs) return false; // no filesystem, nothing to clear
   if (_fs->exists("/s_contacts")) {
     _fs->remove("/s_contacts");
+  }
+  if (_fs->exists(ACL_TMP_FILE)) {
+    _fs->remove(ACL_TMP_FILE);
   }
   memset(clients, 0, sizeof(clients));
   num_clients = 0;

@@ -81,10 +81,18 @@ extern "C"
 // Power management boot protection threshold (millivolts)
 // Set to 0 to disable boot protection
 #define PWRMGT_VOLTAGE_BOOTLOCK 3300   // Won't boot below this voltage (mV)
+// Switch off while running below this voltage (mV). Keep it under PWRMGT_VOLTAGE_BOOTLOCK.
+#define PWRMGT_VOLTAGE_RUNTIME  3200
 // LPCOMP wake configuration (voltage recovery from SYSTEMOFF)
 // AIN3 = P0.05 = PIN_A0 / PIN_VBAT_READ
 #define PWRMGT_LPCOMP_AIN 3
-#define PWRMGT_LPCOMP_REFSEL 4  // 5/8 VDD (~3.13-3.44V)
+#define PWRMGT_LPCOMP_REFSEL 4  // 5/8 VDD (~3.24-3.57V for VDD 3.0-3.3V)
+// The comparator only fires on an upward crossing. If VDD sags, 5/8 can fall below PWRMGT_VOLTAGE_BOOTLOCK,
+// and arming it with the input already above would leave the board off. This higher level is used then.
+#define PWRMGT_LPCOMP_REFSEL_FALLBACK 13  // 11/16 VDD (~3.57-3.92V for VDD 3.0-3.3V)
+// A low-battery shutdown this soon after waking from one arms the fallback level instead,
+// so a cell that only just recovers has to charge further before the next start.
+#define PWRMGT_QUICK_RESHUTDOWN_MS (10UL * 60 * 1000)
 
 // Other pins
 #define WB_I2C1_SDA (13) // SENSOR_SLOT IO_SLOT
