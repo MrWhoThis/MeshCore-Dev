@@ -1,0 +1,49 @@
+name: Build Heltec V4 Repeater
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'variants/heltec_v4/**'
+      - 'src/helpers/ESP32Board.*'
+      - 'src/helpers/CommonCLI.cpp'
+      - '.github/workflows/build-heltec-v4-repeater.yml'
+  push:
+    branches:
+      - 'claude/heltec-v4-*'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        environment:
+          # repeaters with low-battery shutdown
+          - heltec_v4_repeater
+          - heltec_v4_tft_repeater
+          - heltec_v4_expansionkit_repeater
+          # other Heltec V4 firmware, built without it
+          - heltec_v4_room_server
+          - heltec_v4_companion_radio_ble
+    steps:
+      - name: Clone Repo
+        uses: actions/checkout@v6
+
+      - name: Setup Build Environment
+        uses: ./.github/actions/setup-build-environment
+
+      - name: Build Firmware
+        env:
+          FIRMWARE_VERSION: "1.18-filter-acl-lowbatt"
+        run: /usr/bin/env bash build.sh build-firmware ${{ matrix.environment }}
+
+      - name: Upload Firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.environment }}
+          path: out
+          if-no-files-found: error

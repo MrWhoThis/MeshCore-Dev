@@ -128,6 +128,7 @@ It is a private message from `08` to `7d` sent as a **flood** instead of along a
 | `examples/simple_repeater/MyMesh.{h,cpp}` | Hooks the ACL into `allowPacketForward()` and the CLI |
 | `test/test_forward_acl/` | Native unit tests (`pio test -e native -f test_forward_acl`) |
 | `docs/cli_commands.md` | Forwarding ACL documentation |
+| `variants/heltec_v4/HeltecV4Board.{h,cpp}` | Heltec V4 repeaters switch off on a low battery and restart when it recovers ([docs](docs/heltec_v4_low_battery.md)) |
 
 Companion, room server and sensor firmware are unchanged from upstream.
 
