@@ -64,6 +64,25 @@ MultiSerialInterface interface_manager;
   #endif
 #endif
 
+// include websocket transport (dials out to the meshcore-api-proxy server)
+#ifdef ENABLE_WS_TRANSPORT
+  #if !defined(ESP32)
+    #error "ENABLE_WS_TRANSPORT needs ESP32"
+  #endif
+  #ifdef ENABLE_WIFI_INTERFACE
+    #error "ENABLE_WS_TRANSPORT and ENABLE_WIFI_INTERFACE are mutually exclusive"
+  #endif
+  #ifndef WIFI_SSID
+    #define WIFI_SSID ""
+  #endif
+  #ifndef WIFI_PWD
+    #define WIFI_PWD ""
+  #endif
+  #include <WiFi.h>
+  #include <helpers/ws/WebSocketInterface.h>
+  WebSocketInterface ws_interface;
+#endif
+
 // include usb interface
 #if defined(ENABLE_USB_INTERFACE)
   #include <helpers/ArduinoSerialInterface.h>
@@ -121,6 +140,14 @@ MyMesh the_mesh(radio_driver, fast_rng, rtc_clock, tables, store);
 void halt() {
   while (1) ;
 }
+
+#ifdef ENABLE_WS_TRANSPORT
+// WELCOME carries the server's clock; keep the RTC within a couple of seconds.
+static void wsSetTime(uint32_t server_secs) {
+  uint32_t now = rtc_clock.getCurrentTime();
+  if (server_secs > now + 2 || server_secs + 2 < now) rtc_clock.setCurrentTime(server_secs);
+}
+#endif
 
 /* WIFI RECONNECT TRACKERS */
 #ifdef ENABLE_WIFI_INTERFACE
@@ -251,6 +278,25 @@ void setup() {
     interface_manager.addInterface(InterfaceType::WiFi, &wifi_interface);
   } else {
     WIFI_DEBUG_PRINTLN("wifi disabled");
+  }
+#endif
+
+// add websocket transport
+#ifdef ENABLE_WS_TRANSPORT
+  {
+    const char* ssid = the_mesh.getNodePrefs()->wifi_ssid[0] ? the_mesh.getNodePrefs()->wifi_ssid : WIFI_SSID;
+    const char* pwd  = the_mesh.getNodePrefs()->wifi_ssid[0] ? the_mesh.getNodePrefs()->wifi_pwd : WIFI_PWD;
+    if (ssid[0] && the_mesh.getNodePrefs()->wifi_enabled) {
+      board.setInhibitSleep(true);   // keep WiFi up
+      WiFi.mode(WIFI_STA);
+      WiFi.setAutoReconnect(true);
+      WiFi.begin(ssid, pwd);
+      if (ws_interface.begin(the_mesh.self_id.pub_key, wsSetTime)) {
+        interface_manager.addInterface(InterfaceType::WiFi, &ws_interface);
+      }
+    } else {
+      Serial.println("[ws] no WiFi SSID configured — transport disabled");
+    }
   }
 #endif
 

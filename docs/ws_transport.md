@@ -1,0 +1,92 @@
+# WebSocket transport (remote companion radio)
+
+Build `heltec_v4_companion_radio_ws` and the companion radio **dials out** to a
+[meshcore-api-proxy](https://github.com/MrWhoThis/meshcore-api-proxy) server
+over `wss://` (normally through a Cloudflare Tunnel) instead of listening on
+TCP port 5000. The radio can then sit on any WiFi network.
+
+The wire protocol, server side and rollout plan are specified in the proxy
+repo: `docs/ws-firmware-redesign.md` (protocol v1). This file covers the
+firmware side.
+
+## What it does
+
+- **Same companion protocol.** Frames are unchanged and wrapped in a small
+  envelope (`src/helpers/ws/WsProtocol.h`). MyMesh is untouched apart from
+  wider `#if` guards so the WiFi prefs/CLI exist in this build.
+- **No silent loss.** Every push frame (raw RX log, adverts, path updates,
+  messages...) gets a per-boot sequence number and stays in a PSRAM replay
+  ring (`WS_RING_SLOTS`, default 8000 ≈ 1.5 MB) until the server acks it. On
+  reconnect the server says what it already has and the radio replays the
+  rest. If the ring overflows, the radio reports a GAP.
+- **Messages are pushed.** When MyMesh queues a received message, the
+  transport feeds it a local `SYNC_NEXT_MESSAGE` (only between server
+  commands) and sends the reply as a sequenced push, so the device's small
+  offline queue drains straight into the replay ring.
+- **Always "connected" to MyMesh.** RX logging and message delivery continue
+  during an outage; the frames wait in the ring.
+- **Server clock.** WELCOME carries the server's time; the RTC is set from it.
+- **Signed OTA with rollback** (below).
+
+## Files
+
+| File | Role |
+|---|---|
+| `src/helpers/ws/WebSocketInterface.*` | `BaseSerialInterface`: HELLO/WELCOME, ack/replay, GAP, ping, message push, CMD/RESP |
+| `src/helpers/ws/WsLink.*` | FreeRTOS task (core 0) owning the WebSocket (links2004/WebSockets over `WiFiClientSecure` with the core's full CA bundle); talks to the mesh loop through ring buffers tagged with a connection generation |
+| `src/helpers/ws/WsPushRing.*` | PSRAM replay ring |
+| `src/helpers/ws/WsOta.*` | OTA task: HTTPS download with Range resume, SHA-256 + ed25519 check, boot-partition switch, confirm/rollback |
+| `src/helpers/ws/WsSettings.*` | server URL, token, Cloudflare Access headers (NVS, build-flag defaults) |
+| `bin/ws-sign-firmware.mjs` | key generation and image signing |
+| `test/test_ws_transport/` | native unit tests (`pio test -e native -f test_ws_transport`) |
+
+## Configure and build
+
+Set these in `variants/heltec_v4/platformio.ini` (or a local env that extends
+`heltec_v4_companion_radio_ws`):
+
+| Flag | Meaning |
+|---|---|
+| `WIFI_SSID`, `WIFI_PWD` | WiFi defaults (the companion CLI's `set wifi.ssid` / `set wifi.pwd` override them) |
+| `WS_SERVER_URL` | e.g. `wss://radio.example.com/radio` (`ws://host:5003/radio` for LAN bench tests) |
+| `WS_DEVICE_TOKEN` | must equal the proxy's `WS_DEVICE_TOKEN` |
+| `WS_CF_ACCESS_ID`, `WS_CF_ACCESS_SECRET` | Cloudflare Access service token, if the hostname is protected |
+| `WS_OTA_PUBKEY` | ed25519 public key (64 hex). **Without it every OTA offer is rejected.** |
+| `WS_FW_VERSION` | version reported in HELLO and used for rollback detection — bump it for every OTA image |
+
+```bash
+pio run -e heltec_v4_companion_radio_ws
+pio run -e heltec_v4_companion_radio_ws -t upload     # first flash over USB
+```
+
+## OTA
+
+1. Once: `node bin/ws-sign-firmware.mjs keygen ~/meshcore-ota-keys` — keep the
+   private key offline. Put the printed public key in `WS_OTA_PUBKEY` (firmware)
+   and `FIRMWARE_PUBKEY` (proxy `.env`).
+2. Per release: bump `WS_FW_VERSION`, build, then
+   `node bin/ws-sign-firmware.mjs sign ~/meshcore-ota-keys/ota-signing-key.pem .pio/build/heltec_v4_companion_radio_ws/firmware.bin 0.2.0 heltec_v4 <proxy FIRMWARE_DIR>`
+3. On the server: `node tools/radio.js ota-push 0.2.0`.
+
+The radio downloads the image into the inactive slot (the default 16 MB table
+has two 6.25 MB app slots; the image is ~1.3 MB), checks size, SHA-256 and the
+signature **before** switching the boot partition, and reboots. The new image
+boots in *pending verify* (the core's bootloader has
+`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`). It marks itself valid only after the
+server answers its HELLO with WELCOME. A crash, a watchdog reset, or no
+WELCOME within 5 minutes (`WS_OTA_CONFIRM_MS`) boots the previous image, and
+its next HELLO reports `rolled_back`.
+
+### Bench-test before the radio goes remote
+
+Good image → confirmed; image that crashes at boot → rolled back; image with
+the wrong `WS_SERVER_URL` → rolled back after 5 min; power cut and WiFi drop
+mid-download; wrong signature; truncated file; downgrade.
+
+## Not done yet
+
+- Captive-portal provisioning of server URL / token (today: build flags or NVS
+  via `WsSettings::save()`; WiFi via the companion CLI).
+- Recovery button at boot to open the portal.
+- Stage 2 capabilities: `RX_META`, `SEND_AS`, device health push.
+- V3 target (no PSRAM: smaller ring in internal RAM).
