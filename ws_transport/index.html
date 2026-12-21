@@ -692,6 +692,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Configure and build">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#configure-over-usb-serial" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Configure over USB serial
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -797,6 +814,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Configure and build">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#configure-over-usb-serial" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Configure over USB serial
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -970,6 +1004,18 @@ firmware side.</p>
 <pre><code class="language-bash">pio run -e heltec_v4_companion_radio_ws
 pio run -e heltec_v4_companion_radio_ws -t upload     # first flash over USB
 </code></pre>
+<h3 id="configure-over-usb-serial">Configure over USB serial</h3>
+<p>The WS build has no USB app interface, so the config CLI is always served on
+USB serial (115200 baud, no button press needed). Values are saved to flash
+and override the build flags; reboot to apply.</p>
+<pre><code>set wifi.ssid &lt;name&gt;            # spaces allowed, no quotes
+set wifi.pwd &lt;password&gt;
+set ws.url ws://192.168.1.10:5003/radio
+set ws.token &lt;proxy WS_DEVICE_TOKEN&gt;
+get ws.url                      # get ws.token only shows whether it is set and its length
+reboot
+</code></pre>
+<p>Then <code>get wifi.status</code> should say <code>connected</code>, and the proxy logs the HELLO.</p>
 <h2 id="ota">OTA</h2>
 <ol>
 <li>Once: <code>node bin/ws-sign-firmware.mjs keygen ~/meshcore-ota-keys</code> — keep the
@@ -993,8 +1039,8 @@ the wrong <code>WS_SERVER_URL</code> → rolled back after 5 min; power cut and 
 mid-download; wrong signature; truncated file; downgrade.</p>
 <h2 id="not-done-yet">Not done yet</h2>
 <ul>
-<li>Captive-portal provisioning of server URL / token (today: build flags or NVS
-  via <code>WsSettings::save()</code>; WiFi via the companion CLI).</li>
+<li>Captive-portal provisioning of server URL / token (today: build flags or the
+  serial CLI above).</li>
 <li>Recovery button at boot to open the portal.</li>
 <li>Stage 2 capabilities: <code>RX_META</code>, <code>SEND_AS</code>, device health push.</li>
 <li>V3 target (no PSRAM: smaller ring in internal RAM).</li>
