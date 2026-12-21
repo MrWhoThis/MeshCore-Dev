@@ -33,6 +33,7 @@ static bool isMessageCode(uint8_t c) {
 bool WebSocketInterface::begin(const uint8_t* pubkey, TimeCallback on_server_time) {
   memcpy(_pubkey, pubkey, 32);
   _on_time = on_server_time;
+  WsGuard::captureResetReason();
   do { _boot_id = esp_random(); } while (_boot_id == 0);
 
   _settings.load();
@@ -49,6 +50,7 @@ bool WebSocketInterface::begin(const uint8_t* pubkey, TimeCallback on_server_tim
     WSI_LOG("could not start link task");
     return false;
   }
+  if (!_guard.begin(&_ota)) WSI_LOG("could not start guard task");
   WSI_LOG("boot %08x, ring %u slots, server %s", (unsigned)_boot_id, (unsigned)_ring.capacity(), _settings.url);
   _ready = true;
   return true;
@@ -143,6 +145,7 @@ size_t WebSocketInterface::checkRecvFrame(uint8_t dest[]) {
 
 void WebSocketInterface::loop() {
   if (!_ready) return;
+  WsGuard::beatLoop();
 
   uint8_t item[WS_MAX_ENVELOPE + 1];
   for (int i = 0; i < 16; i++) {
@@ -200,6 +203,7 @@ void WebSocketInterface::handleInbound(const uint8_t* item, size_t len) {
 
 void WebSocketInterface::handleEnvelope(const uint8_t* env, size_t len) {
   _last_rx_ms = millis();
+  WsGuard::heardServer();
   uint8_t type = env[0];
   const uint8_t* b = env + 1;
   int blen = (int)len - 1;
@@ -274,8 +278,9 @@ void WebSocketInterface::sendHello() {
   p += ws_put_str(env + p, WS_BOARD);
   memcpy(env + p, _pubkey, 32); p += 32;
   env[p++] = _ota.helloResult();
+  env[p++] = WsGuard::resetReason();   // optional trailing byte; older servers ignore it
   sendEnvelope(env, p);
-  WSI_LOG("HELLO sent (holding %u..%u)", (unsigned)_ring.oldestSeq(), (unsigned)(_ring.nextSeq() - 1));
+  WSI_LOG("HELLO sent (holding %u..%u, last reset %u)", (unsigned)_ring.oldestSeq(), (unsigned)(_ring.nextSeq() - 1), (unsigned)WsGuard::resetReason());
 }
 
 bool WebSocketInterface::sendEnvelope(const uint8_t* env, size_t len) {

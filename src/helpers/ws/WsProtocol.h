@@ -38,6 +38,23 @@
 #define WS_OTA_CONFIRMED    6
 #define WS_OTA_ROLLED_BACK  7
 
+// HELLO reset_reason (optional trailing byte after ota_result; older servers
+// ignore it). 1..9 mirror esp_reset_reason(); 0x10+ are restarts WsGuard chose.
+#define WS_RESET_UNKNOWN           0
+#define WS_RESET_POWER_ON          1
+#define WS_RESET_SOFTWARE          2   // reboot command, OTA, or ESP.restart()
+#define WS_RESET_PANIC             3   // exception / abort
+#define WS_RESET_INT_WDT           4
+#define WS_RESET_TASK_WDT          5
+#define WS_RESET_OTHER_WDT         6
+#define WS_RESET_BROWNOUT          7
+#define WS_RESET_DEEP_SLEEP        8
+#define WS_RESET_EXTERNAL          9   // reset pin / USB
+#define WS_RESET_GUARD_NO_WIFI     0x10
+#define WS_RESET_GUARD_NO_SERVER   0x11
+#define WS_RESET_GUARD_LOOP_STALL  0x12
+#define WS_RESET_GUARD_LINK_STALL  0x13
+
 // largest envelope either side sends (OTA_OFFER: 1 + 256 + 4 + 32 + 64 + 256)
 #define WS_MAX_ENVELOPE  640
 

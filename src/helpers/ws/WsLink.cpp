@@ -1,5 +1,6 @@
 #include "WsLink.h"
 #include "WsProtocol.h"
+#include "WsGuard.h"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebSocketsClient.h>
@@ -134,6 +135,7 @@ void WsLink::run() {
   bool started = false;
 
   for (;;) {
+    WsGuard::beatLink();
     if (WiFi.status() != WL_CONNECTED) {
       if (_up) { _up = false; postEvent(LINK_EV_DISCONNECTED); }
       vTaskDelay(pdMS_TO_TICKS(250));
