@@ -44,7 +44,7 @@ jobs:
       - name: Build Firmware
         if: matrix.environment != 'heltec_v4_repeater'
         env:
-          FIRMWARE_VERSION: "1.18-acl-lowbat"
+          FIRMWARE_VERSION: "1.19-acl-lowbat"
         run: /usr/bin/env bash build.sh build-firmware ${{ matrix.environment }}
 
       - name: Upload Firmware

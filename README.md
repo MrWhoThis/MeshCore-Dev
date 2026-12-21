@@ -1,6 +1,6 @@
 # MeshCore-Dev — Connecticut Mesh fork
 
-> **This is a fork of [MeshCore](https://github.com/meshcore-dev/MeshCore) v1.18.0 with one addition: a forwarding ACL (blocklist) for repeaters, covering both direct messages and group/channel messages.**
+> **This is a fork of [MeshCore](https://github.com/meshcore-dev/MeshCore) v1.19.0. Its main addition is a forwarding ACL (blocklist) for repeaters, covering both direct messages and group/channel messages.**
 >
 > For general MeshCore documentation, hardware support, flashing and clients, see the [upstream project](https://github.com/meshcore-dev/MeshCore) and [docs.meshcore.io](https://docs.meshcore.io).
 
@@ -11,7 +11,7 @@ The Connecticut Mesh has been taking floods of junk traffic coming in from nodes
 This fork adds a small, opt-in **forwarding ACL** to the Simple Repeater. Operators can stop their repeater from **re-transmitting** packets that match a source, a destination, and/or the first repeater the packets entered the mesh through. Nothing else changes:
 
 - Packets addressed to the repeater itself are still received and processed normally. Only forwarding is suppressed.
-- The ACL is **off by default**. A repeater flashed with this firmware behaves exactly like stock v1.18.0 until an admin adds rules and runs `acl on`. No rules are built into the firmware.
+- The ACL is **off by default**. A repeater flashed with this firmware forwards exactly like stock v1.19.0 until an admin adds rules and runs `acl on`. No rules are built into the firmware.
 - Direct-message rules check `REQ`, `RESPONSE`, `TXT_MSG` and `PATH` packets, which carry cleartext source and destination hashes. Group rules (`acl add grp <hop> <chan>`) check channel/group messages by channel hash and first hop, since their sender is encrypted. Type rules (`acl add type <payload> <route>`) match any packet by payload type and route, within safety limits that keep acks, paths, adverts and traces flowing.
 - Any rule can be narrowed to one path hash size (`h1`, `h2`, `h3`) and to packets past a hop count (`>N`).
 
@@ -120,7 +120,7 @@ A captured copy of the flood traffic:
 
 It is a private message from `08` to `7d` sent as a **flood** instead of along a known route, so every repeater that hears it re-broadcasts it across the whole mesh. This copy had already been relayed by 6 repeaters. Rule `c8/08/7d` matches it: the first hop is `c8`, the source is `08` and the destination is `7d`. The hop rule only looks at the first path entry, so the message is caught however far it has already spread. The message body is encrypted; a repeater only sees the cleartext `08` → `7d` header, which is exactly what DM rules match on.
 
-## What changed vs. upstream v1.18.0
+## What changed vs. upstream v1.19.0
 
 | File | Change |
 |---|---|
@@ -134,7 +134,7 @@ It is a private message from `08` to `7d` sent as a **flood** instead of along a
 
 Companion, room server and sensor firmware are unchanged from upstream.
 
-`ver` on a repeater prints `1.18 acl lowbat (<build date>)`.
+`ver` on a repeater prints `1.19 acl lowbat (<build date>)`.
 
 ### Building the repeaters
 
