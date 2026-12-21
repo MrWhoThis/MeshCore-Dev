@@ -778,6 +778,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#staying-reachable-wsguard" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Staying reachable (WsGuard)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#bench-test-before-the-radio-goes-remote" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -899,6 +910,17 @@
   
     <nav class="md-nav" aria-label="OTA">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#staying-reachable-wsguard" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Staying reachable (WsGuard)
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#bench-test-before-the-radio-goes-remote" class="md-nav__link">
@@ -1087,6 +1109,48 @@ boots in <em>pending verify</em> (the core's bootloader has
 server answers its HELLO with WELCOME. A crash, a watchdog reset, or no
 WELCOME within 5 minutes (<code>WS_OTA_CONFIRM_MS</code>) boots the previous image, and
 its next HELLO reports <code>rolled_back</code>.</p>
+<h3 id="staying-reachable-wsguard">Staying reachable (<code>WsGuard</code>)</h3>
+<p>Nobody is there to press reset, so the radio looks after its own link.
+A small task on core 0 (<code>src/helpers/ws/WsGuard.*</code>, decisions in
+<code>WsHealth.*</code>, unit-tested natively) checks once a second:</p>
+<table>
+<thead>
+<tr>
+<th>Condition</th>
+<th>Action</th>
+<th>Define (default)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>WiFi down</td>
+<td><code>WiFi.reconnect()</code>, again every interval</td>
+<td><code>WS_GUARD_KICK_MS</code> (2 min)</td>
+</tr>
+<tr>
+<td>WiFi down</td>
+<td>restart</td>
+<td><code>WS_GUARD_WIFI_REBOOT_MS</code> (10 min)</td>
+</tr>
+<tr>
+<td>Nothing from the server (WiFi up or not)</td>
+<td>restart</td>
+<td><code>WS_GUARD_SERVER_REBOOT_MS</code> (30 min, 0 = off)</td>
+</tr>
+<tr>
+<td>Main loop or link task stopped</td>
+<td>restart</td>
+<td><code>WS_GUARD_STALL_MS</code> (2 min)</td>
+</tr>
+</tbody>
+</table>
+<p>Nothing link-related restarts during an OTA download. The guard task is on the
+ESP-IDF task watchdog, so a wedged core 0 panics and restarts instead.
+A restart loses whatever is still waiting in the replay ring (PSRAM), which is
+why the server limit is long: a proxy redeploy costs nothing.</p>
+<p>Before restarting, the guard records why in RTC memory. Every HELLO carries a
+trailing <code>reset_reason</code> byte (power on, panic, task watchdog, brownout, ...,
+or the guard's own reason), and the proxy logs it on <code>radio rebooted</code>.</p>
 <h3 id="bench-test-before-the-radio-goes-remote">Bench-test before the radio goes remote</h3>
 <p>Good image → confirmed; image that crashes at boot → rolled back; image with
 the wrong <code>WS_SERVER_URL</code> → rolled back after 5 min; power cut and WiFi drop
