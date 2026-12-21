@@ -968,6 +968,13 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   _prefs.cad_enabled = 0;            // hardware CAD before TX (off by default; 'set cad on')
   _prefs.loop_detect = LOOP_DETECT_MINIMAL;
 
+  // power saving on for NEW installs (a node with saved prefs keeps its setting; 'powersaving off' turns it off)
+#ifdef REPEATER_POWERSAVING_DEFAULT
+  _prefs.powersaving_enabled = REPEATER_POWERSAVING_DEFAULT;
+#else
+  _prefs.powersaving_enabled = 1;
+#endif
+
   // bridge defaults
   _prefs.bridge_enabled = 1;    // enabled
   _prefs.bridge_delay   = 500;  // milliseconds

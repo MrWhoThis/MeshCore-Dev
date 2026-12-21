@@ -129,6 +129,23 @@ It is a private message from `08` to `7d` sent as a **flood** instead of along a
 | `test/test_forward_acl/` | Native unit tests (`pio test -e native -f test_forward_acl`) |
 | `docs/cli_commands.md` | Forwarding ACL documentation |
 | `variants/heltec_v4/HeltecV4Board.{h,cpp}` | Heltec V4 repeaters switch off on a low battery and restart when it recovers ([docs](docs/heltec_v4_low_battery.md)) |
+| `examples/simple_repeater/MyMesh.cpp` | Power saving is on by default for new installs (`REPEATER_POWERSAVING_DEFAULT=0` to build without). A node that already has saved settings keeps its own; `powersaving on` / `powersaving off` changes it |
+| `bin/build-repeaters.sh` | Builds the Heltec V4 and RAK3401 1W repeaters into `out/` with board-named files |
 
 Companion, room server and sensor firmware are unchanged from upstream.
+
+`ver` on a repeater prints `1.18 acl lowbat (<build date>)`.
+
+### Building the repeaters
+
+```
+bin/build-repeaters.sh              # both boards; or: heltec-v4, rak3401-1w
+```
+
+| File in `out/` | Board | Use |
+|---|---|---|
+| `heltec-v4-repeater-<ver>-<sha>.bin` | Heltec V4 | update / OTA (app image at 0x10000) |
+| `heltec-v4-repeater-<ver>-<sha>-merged.bin` | Heltec V4 | fresh install (full image at 0x0) |
+| `rak3401-1w-repeater-<ver>-<sha>-ota.zip` | RAK3401 1W | nRF DFU / OTA |
+| `rak3401-1w-repeater-<ver>-<sha>.uf2` | RAK3401 1W | UF2 bootloader drag-and-drop |
 

@@ -32,7 +32,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-  #define FIRMWARE_VERSION   "1.18 filter acl"
+  #define FIRMWARE_VERSION   "1.18 acl lowbat"
 #endif
 
 #ifndef LORA_FREQ

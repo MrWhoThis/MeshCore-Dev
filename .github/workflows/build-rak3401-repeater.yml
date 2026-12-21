@@ -19,10 +19,8 @@ jobs:
       - name: Setup Build Environment
         uses: ./.github/actions/setup-build-environment
 
-      - name: Build Firmware
-        env:
-          FIRMWARE_VERSION: "1.18-filter-acl-lowbatt"
-        run: /usr/bin/env bash build.sh build-firmware RAK_3401_repeater
+      - name: Build Firmware (board-named, version from source)
+        run: /usr/bin/env bash bin/build-repeaters.sh rak3401-1w
 
       - name: Upload Firmware
         uses: actions/upload-artifact@v7
