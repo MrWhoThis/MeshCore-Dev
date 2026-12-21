@@ -59,6 +59,23 @@ pio run -e heltec_v4_companion_radio_ws
 pio run -e heltec_v4_companion_radio_ws -t upload     # first flash over USB
 ```
 
+### Configure over USB serial
+
+The WS build has no USB app interface, so the config CLI is always served on
+USB serial (115200 baud, no button press needed). Values are saved to flash
+and override the build flags; reboot to apply.
+
+```
+set wifi.ssid <name>            # spaces allowed, no quotes
+set wifi.pwd <password>
+set ws.url ws://192.168.1.10:5003/radio
+set ws.token <proxy WS_DEVICE_TOKEN>
+get ws.url                      # get ws.token only shows whether it is set and its length
+reboot
+```
+
+Then `get wifi.status` should say `connected`, and the proxy logs the HELLO.
+
 ## OTA
 
 1. Once: `node bin/ws-sign-firmware.mjs keygen ~/meshcore-ota-keys` — keep the
@@ -85,8 +102,8 @@ mid-download; wrong signature; truncated file; downgrade.
 
 ## Not done yet
 
-- Captive-portal provisioning of server URL / token (today: build flags or NVS
-  via `WsSettings::save()`; WiFi via the companion CLI).
+- Captive-portal provisioning of server URL / token (today: build flags or the
+  serial CLI above).
 - Recovery button at boot to open the portal.
 - Stage 2 capabilities: `RX_META`, `SEND_AS`, device health push.
 - V3 target (no PSRAM: smaller ring in internal RAM).

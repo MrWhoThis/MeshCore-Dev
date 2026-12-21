@@ -5,6 +5,9 @@
 #include <WiFi.h>
 #endif
 #include <Mesh.h>
+#ifdef ENABLE_WS_TRANSPORT
+#include <helpers/ws/WsSettings.h>
+#endif
 
 #define CMD_APP_START                 1
 #define CMD_SEND_TXT_MSG              2
@@ -2181,6 +2184,41 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   }
 #endif
 
+#ifdef ENABLE_WS_TRANSPORT
+  // WebSocket transport settings (NVS namespace "ws"). Edits a fresh copy and
+  // saves it; the running link keeps its settings until reboot.
+  if (memcmp(command, "set ws.url ", 11) == 0) {
+    WsSettings ws; ws.load();
+    const char* v = &command[11];
+    if (strlen(v) >= sizeof(ws.url)) { strcpy(reply, "Error, url too long"); return true; }
+    StrHelper::strncpy(ws.url, v, sizeof(ws.url));
+    if (!ws.parseUrl()) { strcpy(reply, "Error, bad url (ws://host:port/path or wss://...)"); return true; }
+    if (!ws.save()) { strcpy(reply, "Error, save failed"); return true; }
+    sprintf(reply, "> ws.url is now %s (reboot to apply)", ws.url);
+    return true;
+  }
+  if (strcmp(command, "get ws.url") == 0) {
+    WsSettings ws; ws.load();
+    sprintf(reply, "> %s", ws.url[0] ? ws.url : "(not set)");
+    return true;
+  }
+  if (memcmp(command, "set ws.token ", 13) == 0) {
+    WsSettings ws; ws.load();
+    const char* v = &command[13];
+    if (strlen(v) >= sizeof(ws.token)) { strcpy(reply, "Error, token too long"); return true; }
+    StrHelper::strncpy(ws.token, v, sizeof(ws.token));
+    if (!ws.save()) { strcpy(reply, "Error, save failed"); return true; }
+    sprintf(reply, "> ws.token updated, %d chars (reboot to apply)", (int)strlen(ws.token));
+    return true;
+  }
+  if (strcmp(command, "get ws.token") == 0) {   // never echo the secret itself
+    WsSettings ws; ws.load();
+    if (ws.token[0]) sprintf(reply, "> set, %d chars", (int)strlen(ws.token));
+    else strcpy(reply, "> (not set)");
+    return true;
+  }
+#endif
+
   if (strcmp(command, "board") == 0) {
     strcpy(reply, board.getManufacturerName());
     return true;
@@ -2422,6 +2460,10 @@ void MyMesh::loop() {
 #if defined(ENABLE_WIFI_INTERFACE) && defined(RP2040_PLATFORM) && !defined(ENABLE_USB_INTERFACE)
     // RP2040 WiFi builds are headless and have no way into the rescue CLI (that needs a
     // display + long-press), so serve config commands on the otherwise unused USB serial
+    checkCLIRescueCmd();
+#elif defined(ENABLE_WS_TRANSPORT) && !defined(ENABLE_USB_INTERFACE)
+    // WS builds talk to the app over WiFi, so USB serial is free: serve the config CLI
+    // there too (set wifi.*, set ws.url, set ws.token) without needing the long-press
     checkCLIRescueCmd();
 #endif
   }

@@ -255,7 +255,11 @@ private:
   bool _iter_started;
   bool _cli_rescue;
   bool send_unscoped;   // force un-scoped flood (instead of using send_scope)
+#ifdef ENABLE_WS_TRANSPORT
+  char cli_command[200];   // room for 'set ws.url <url>' / 'set ws.token <token>'
+#else
   char cli_command[80];
+#endif
   char reply_buf[166];
   uint8_t app_target_ver;
   uint8_t *sign_data;
