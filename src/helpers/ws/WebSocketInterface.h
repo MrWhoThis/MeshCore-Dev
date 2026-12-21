@@ -12,7 +12,9 @@
 //    no server command is in flight) and turns each reply into a PUSH, so
 //    queued messages move straight into the replay ring;
 //  * always reports isConnected() so MyMesh keeps producing RX logs and
-//    messages during an outage; they wait in the ring.
+//    messages during an outage; they wait in the ring;
+//  * runs WsGuard, which reconnects WiFi and restarts the radio when the link
+//    stays down or a task stops (see WsGuard.h).
 
 #include <helpers/BaseSerialInterface.h>
 #include "WsProtocol.h"
@@ -20,6 +22,7 @@
 #include "WsLink.h"
 #include "WsOta.h"
 #include "WsSettings.h"
+#include "WsGuard.h"
 
 #ifndef WS_RING_SLOTS
   #define WS_RING_SLOTS 8000      // ~1.5 MB of PSRAM at MAX_FRAME_SIZE
@@ -66,6 +69,7 @@ private:
   WsLink _link;
   WsPushRing _ring;
   WsOta _ota;
+  WsGuard _guard;
   TimeCallback _on_time = nullptr;
   uint8_t _pubkey[32];
   uint32_t _boot_id = 0;

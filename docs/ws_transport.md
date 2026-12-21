@@ -94,6 +94,28 @@ server answers its HELLO with WELCOME. A crash, a watchdog reset, or no
 WELCOME within 5 minutes (`WS_OTA_CONFIRM_MS`) boots the previous image, and
 its next HELLO reports `rolled_back`.
 
+### Staying reachable (`WsGuard`)
+
+Nobody is there to press reset, so the radio looks after its own link.
+A small task on core 0 (`src/helpers/ws/WsGuard.*`, decisions in
+`WsHealth.*`, unit-tested natively) checks once a second:
+
+| Condition | Action | Define (default) |
+|---|---|---|
+| WiFi down | `WiFi.reconnect()`, again every interval | `WS_GUARD_KICK_MS` (2 min) |
+| WiFi down | restart | `WS_GUARD_WIFI_REBOOT_MS` (10 min) |
+| Nothing from the server (WiFi up or not) | restart | `WS_GUARD_SERVER_REBOOT_MS` (30 min, 0 = off) |
+| Main loop or link task stopped | restart | `WS_GUARD_STALL_MS` (2 min) |
+
+Nothing link-related restarts during an OTA download. The guard task is on the
+ESP-IDF task watchdog, so a wedged core 0 panics and restarts instead.
+A restart loses whatever is still waiting in the replay ring (PSRAM), which is
+why the server limit is long: a proxy redeploy costs nothing.
+
+Before restarting, the guard records why in RTC memory. Every HELLO carries a
+trailing `reset_reason` byte (power on, panic, task watchdog, brownout, ...,
+or the guard's own reason), and the proxy logs it on `radio rebooted`.
+
 ### Bench-test before the radio goes remote
 
 Good image → confirmed; image that crashes at boot → rolled back; image with

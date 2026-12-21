@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "helpers/ws/WsPushRing.h"
 #include "helpers/ws/WsProtocol.h"
+#include "helpers/ws/WsHealth.h"
 
 // --- WsPushRing: the replay buffer behind ack/replay/GAP ---
 
@@ -121,4 +122,111 @@ TEST(WsProtocol, TypeAndCapConstantsMatchServer) {
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+// --- WsHealth: when the guard kicks WiFi or restarts the radio ---
+
+static const uint32_t MIN = 60UL * 1000UL;
+static const WsHealthConfig kCfg = { 2 * MIN, 10 * MIN, 30 * MIN, 2 * MIN };
+
+// Everything healthy as of `now`, with WiFi as given.
+static WsHealthInputs fresh(uint32_t now, bool wifi = true) {
+  WsHealthInputs in;
+  in.wifiUp = wifi; in.otaBusy = false;
+  in.serverHeardMs = now; in.loopBeatMs = now; in.linkBeatMs = now;
+  return in;
+}
+
+TEST(WsHealth, HealthyLinkDoesNothing) {
+  WsHealth h(kCfg);
+  h.begin(0);
+  for (uint32_t t = 0; t < 120 * MIN; t += 1000) EXPECT_EQ(h.check(t, fresh(t)), WS_HEALTH_OK);
+}
+
+TEST(WsHealth, KicksWifiEveryKickIntervalThenRestarts) {
+  WsHealth h(kCfg);
+  h.begin(0);
+  int kicks = 0;
+  uint32_t t = 0;
+  WsHealthAction a = WS_HEALTH_OK;
+  for (; t <= 11 * MIN; t += 1000) {
+    WsHealthInputs in = fresh(t, false);   // tasks alive, server "heard" (isolate the WiFi rule)
+    a = h.check(t, in);
+    if (a == WS_HEALTH_KICK_WIFI) kicks++;
+    if (a == WS_HEALTH_REBOOT) break;
+  }
+  EXPECT_EQ(a, WS_HEALTH_REBOOT);
+  EXPECT_EQ(h.rebootReason(), WS_RESET_GUARD_NO_WIFI);
+  EXPECT_EQ(t, 10 * MIN);
+  EXPECT_EQ(kicks, 4);   // at 2, 4, 6 and 8 minutes
+}
+
+TEST(WsHealth, WifiComingBackResetsTheClock) {
+  WsHealth h(kCfg);
+  h.begin(0);
+  EXPECT_EQ(h.check(9 * MIN, fresh(9 * MIN, false)), WS_HEALTH_KICK_WIFI);
+  EXPECT_EQ(h.check(9 * MIN + 1000, fresh(9 * MIN + 1000, true)), WS_HEALTH_OK);
+  // down again: a fresh 2 min before the next kick, 10 min before a restart
+  EXPECT_EQ(h.check(10 * MIN, fresh(10 * MIN, false)), WS_HEALTH_OK);
+  EXPECT_EQ(h.check(11 * MIN + 1000, fresh(11 * MIN + 1000, false)), WS_HEALTH_KICK_WIFI);
+  EXPECT_EQ(h.check(19 * MIN, fresh(19 * MIN, false)), WS_HEALTH_KICK_WIFI);
+  EXPECT_EQ(h.check(19 * MIN + 1001, fresh(19 * MIN + 1001, false)), WS_HEALTH_REBOOT);
+}
+
+TEST(WsHealth, ServerSilentRestartsAfterLimit) {
+  WsHealth h(kCfg);
+  h.begin(0);
+  WsHealthInputs in = fresh(30 * MIN - 1);
+  in.serverHeardMs = 0;
+  EXPECT_EQ(h.check(30 * MIN - 1, in), WS_HEALTH_OK);
+  in = fresh(30 * MIN);
+  in.serverHeardMs = 0;
+  EXPECT_EQ(h.check(30 * MIN, in), WS_HEALTH_REBOOT);
+  EXPECT_EQ(h.rebootReason(), WS_RESET_GUARD_NO_SERVER);
+}
+
+TEST(WsHealth, ServerRuleCanBeTurnedOff) {
+  WsHealthConfig cfg = kCfg;
+  cfg.serverRebootMs = 0;
+  WsHealth h(cfg);
+  h.begin(0);
+  WsHealthInputs in = fresh(500 * MIN);
+  in.serverHeardMs = 0;
+  EXPECT_EQ(h.check(500 * MIN, in), WS_HEALTH_OK);
+}
+
+TEST(WsHealth, StalledTasksRestart) {
+  WsHealth h(kCfg);
+  h.begin(0);
+  WsHealthInputs in = fresh(5 * MIN);
+  in.loopBeatMs = 3 * MIN;
+  EXPECT_EQ(h.check(5 * MIN, in), WS_HEALTH_REBOOT);
+  EXPECT_EQ(h.rebootReason(), WS_RESET_GUARD_LOOP_STALL);
+
+  in = fresh(5 * MIN);
+  in.linkBeatMs = 3 * MIN - 1;
+  EXPECT_EQ(h.check(5 * MIN, in), WS_HEALTH_REBOOT);
+  EXPECT_EQ(h.rebootReason(), WS_RESET_GUARD_LINK_STALL);
+}
+
+TEST(WsHealth, OtaDownloadHoldsOffLinkRestartsButNotStalls) {
+  WsHealth h(kCfg);
+  h.begin(0);
+  WsHealthInputs in = fresh(40 * MIN, false);
+  in.otaBusy = true;
+  in.serverHeardMs = 0;
+  EXPECT_EQ(h.check(40 * MIN, in), WS_HEALTH_OK);
+  in.loopBeatMs = 0;
+  EXPECT_EQ(h.check(40 * MIN, in), WS_HEALTH_REBOOT);
+  EXPECT_EQ(h.rebootReason(), WS_RESET_GUARD_LOOP_STALL);
+}
+
+TEST(WsHealth, SurvivesMillisWraparound) {
+  WsHealth h(kCfg);
+  uint32_t start = 0xFFFFFFFFu - 30 * 1000;   // 30 s before millis() wraps
+  h.begin(start);
+  uint32_t t = start;
+  for (int i = 0; i < 60; i++, t += 1000) EXPECT_EQ(h.check(t, fresh(t)), WS_HEALTH_OK);
+  EXPECT_EQ(h.check(start + 2 * MIN, fresh(start + 2 * MIN, false)), WS_HEALTH_OK);   // was up a moment ago
+  EXPECT_EQ(h.check(start + 4 * MIN + 1000, fresh(start + 4 * MIN + 1000, false)), WS_HEALTH_KICK_WIFI);
 }
