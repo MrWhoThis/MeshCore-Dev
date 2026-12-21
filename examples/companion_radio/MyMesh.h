@@ -11,7 +11,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "1.18 filter acl"
+#define FIRMWARE_VERSION "1.18 acl lowbat"
 #endif
 
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
