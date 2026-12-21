@@ -7,7 +7,7 @@
 #
 # Unlike build.sh, this does not override FIRMWARE_VERSION, so `ver` on the
 # node prints the version from examples/simple_repeater/MyMesh.h and the
-# compiler's build date, e.g. "1.18 acl lowbat (Dec 21 2026)".
+# compiler's build date, e.g. "1.19 acl lowbat (Dec 21 2026)".
 #
 # Output (VER = that version with spaces as dashes, SHA = short commit):
 #   heltec-v4-repeater-VER-SHA.bin          app image (update / OTA, flash at 0x10000)
