@@ -135,9 +135,10 @@ This document provides an overview of CLI commands that can be sent to MeshCore 
 
 A blocklist that stops this repeater from **re-transmitting** matching packets, to keep a noisy sender off this repeater's airtime. Packets are still processed locally exactly as before (if this repeater is the destination it still receives them); only forwarding is suppressed, so no rule can lock you out of the repeater. Admin only; works from the serial console and from the apps' remote admin terminal.
 
-There are three kinds of rule. Every field that is not `*` must match for the rule to hit. Hex and keywords are case-insensitive.
+There are four kinds of rule. Every field that is not `*` must match for the rule to hit. Hex and keywords are case-insensitive.
 
 - **Direct-message rules**, `<hop> <src> <dst>`: checked against `REQ`, `RESPONSE`, `TXT_MSG` and `PATH` packets (those carry cleartext src/dst hashes).
+- **Anonymous-request rules**, `anon <hop> <src> <dst>`: checked against `ANON_REQ` packets only (repeater/room logins and other anonymous requests). These carry the destination hash and the sender's full public key in the clear; `src` is compared with the key's first byte.
 - **Group rules**, `grp <hop> <chan>`: checked against group text **and** group data packets (`GRP_TXT`, `GRP_DATA`). The sender of a group message is encrypted, so only the channel hash and the path are visible to a repeater.
 - **Type rules**, `type <payload> <route> [<hop>]`: checked against **every** packet, by payload type and route only.
 
@@ -146,8 +147,8 @@ Any rule can also end with a **path hash size** (`h1`, `h2` or `h3`) and a **min
 | Field | Format | Matches |
 |---|---|---|
 | `hop` | 2, 4 or 6 hex chars (1–3 bytes), `0`, or `*` | First entry in the packet's path, i.e. the first repeater that relayed it. See *Path hash sizes* below. `0` matches flood packets nobody has relayed yet (heard straight from the originator, i.e. a direct neighbour). Note `0` (zero hops) is not the same as `00` (a repeater whose hash is `00`). Optional in type rules. |
-| `src` | 2 hex chars or `*` | Source hash (first byte of the sender's public key). DM rules only. |
-| `dst` | 2 hex chars or `*` | Destination hash. DM rules only. |
+| `src` | 2 hex chars or `*` | Source hash (first byte of the sender's public key). DM and anon rules only. |
+| `dst` | 2 hex chars or `*` | Destination hash. DM and anon rules only. |
 | `chan` | 2 hex chars or `*` | Channel hash (first byte of the channel's hash). Group rules only. |
 | `payload` | `req` `resp` `txt` `ack` `advert` `grptxt` `grpdata` `anonreq` `path` `trace` `multi` `ctrl` `raw`, a hex number (`0x0c` or `0c`), or `*` | Payload type. Type rules only. |
 | `route` | `flood`, `direct` or `*` | `flood` matches plain and region-scoped (transport) floods, `direct` both direct forms. Type rules only. |
@@ -163,30 +164,34 @@ This is deliberate: a sender cannot dodge a long rule by switching to a smaller 
 **Hop counts:** `>N` counts the repeaters that relayed the packet before this one, so the same rule catches more on repeaters far from where the traffic starts and less on ones close to it.
 
 **Scope:**
-- DM and group rules never touch adverts, anonymous requests, ACKs, trace, control, multipart or raw packets. Type rules can, within the safety limits below.
+- DM and group rules never touch adverts, anonymous requests, ACKs, trace, control, multipart or raw packets. Anon rules only touch anonymous requests, so blocking all of a node's direct traffic takes a DM rule and an anon rule. Type rules can match any packet, within the safety limits below.
 - A hex `hop` only applies to flood packets that have been relayed at least once; `0` only to flood packets that have not. Neither ever matches direct-routed packets (their path is the route ahead, not behind).
 - Rules with `hop` = `*` and no `>N` apply to both flood and direct packets.
 - Channel hashes are 1 byte, so unrelated channels can share a hash; a group rule hits all of them.
-- DM and group rules only check payload version 1 packets (the only version the firmware currently accepts). Type rules read only the packet header.
+- Source and destination hashes are 1 byte, so a rule also hits other nodes sharing that hash. Set as many of `hop`, `src` and `dst` as you can.
+- DM, anon and group rules only check payload version 1 packets (the only version the firmware currently accepts). Type rules read only the packet header.
 - Rules are checked after the repeater's other forwarding checks. For flood packets a hit is counted once per packet that would otherwise have been re-transmitted; for direct packets every reception counts, including duplicates of the same packet.
 
 **Safety limits:**
-- All-wildcard rules (`* * *`, `grp * *`, `type * *`) are refused, whatever `hN` or `>N` they carry (`type * *` with a hop or `>N` is fine).
+- All-wildcard rules (`* * *`, `anon * * *`, `grp * *`, `type * *`) are refused, whatever `hN` or `>N` they carry (`type * *` with a hop or `>N` is fine).
 - Type rules for `ack`, `path`, `advert`, `trace` or `*` must also set a `hop` or `>N`; a hash size alone doesn't count. Blocking those everywhere would break delivery confirmations, route discovery and node lists for everyone relaying through this repeater.
 - A type rule that can match direct packets (route `direct` or `*`, with no hop and no `>N`) is accepted with a warning, `OK: <n> (warn: direct routes)`: it silently breaks every route that runs through this repeater.
 
 ### Add a rule
 **Usage:**
 - `acl add <hop> <src> <dst> [h1|h2|h3] [>N]`
+- `acl add anon <hop> <src> <dst> [h1|h2|h3] [>N]`
 - `acl add grp <hop> <chan> [h1|h2|h3] [>N]`
 - `acl add type <payload> <route> [<hop>] [h1|h2|h3] [>N]`
 
 **Examples:**
 - `acl add c8 08 7d` - block 08 → 7d traffic that entered the mesh via repeater `c8`
-- `acl add * 08 *` - block everything from source `08`
+- `acl add * 08 *` - block DM-type packets from source `08`
 - `acl add c8f2 * *` - block DM-type packets (`REQ`/`RESPONSE`/`TXT_MSG`/`PATH`) first relayed by repeater `c8f2`
 - `acl add 0 08 *` - block messages from `08` when it is our direct neighbour
 - `acl add c8 08 * >3` - block messages from `08` first relayed by `c8`, once past 3 hops
+- `acl add anon c8 08 7d` - block logins and anonymous requests from `08` to `7d` first relayed by `c8`; other senders behind `c8` are unaffected
+- `acl add anon * 08 *` - block all anonymous requests from `08`
 - `acl add grp c8 11` - block channel `11` group messages that entered the mesh via repeater `c8`
 - `acl add grp c8f2a1 *` - block all group messages first relayed by repeater `c8f2a1`
 - `acl add grp 0 11` - block channel `11` group messages sent by a direct neighbour
@@ -212,6 +217,7 @@ Replies `OK: <n>` with the new rule's 1-based index. Duplicates are rejected; `h
 
 **Note:** up to 4 rules per page, fewer when long type rules wouldn't fit the remote CLI's reply. Each line is:
 - `{n}:{hop}/{src}/{dst} h={hits}` for DM rules, e.g. `1:c8/08/7d h=12`
+- `{n}:anon {hop}/{src}/{dst} h={hits}` for anonymous-request rules, e.g. `6:anon c8/08/7d h=18`
 - `{n}:grp {hop}/#{chan} h={hits}` for group rules, e.g. `2:grp c8f2a1/#11 h=40`
 - `{n}:type {payload}/{route}/{hop} h={hits}` for type rules, e.g. `3:type txt/flood/* h=7`
 
@@ -229,7 +235,7 @@ A hash size and hop count are added at the end, e.g. `4:grp */#d1/h1/>6 h=88` or
 - `acl status` - e.g. `acl on, 3/32 entries, 42 hits`
 - `acl reset` - zero the hit counters
 
-**Note:** Hit counters are kept in RAM only and reset on reboot. Rules and the on/off switch are saved to `/fwd_acl` (file version 3) after every change. On boot the repeater loads that file; if it is missing, corrupt or from older firmware (versions 1 and 2) the file is deleted and the repeater starts with an empty, disabled ACL. Rules from older firmware are not carried over: re-enter them with `acl add` and turn the ACL back `on` after flashing. A leftover `/fwd_acl_def` file from older firmware's build-time default rules is deleted at boot; build-time default rules no longer exist. Older firmware can't read version 3 files either, so flashing back also starts with an empty ACL.
+**Note:** Hit counters are kept in RAM only and reset on reboot. Rules and the on/off switch are saved to `/fwd_acl` (file version 3) after every change. On boot the repeater loads that file; if it is missing, corrupt or from older firmware (versions 1 and 2) the file is deleted and the repeater starts with an empty, disabled ACL. Rules from older firmware are not carried over: re-enter them with `acl add` and turn the ACL back `on` after flashing. A leftover `/fwd_acl_def` file from older firmware's build-time default rules is deleted at boot; build-time default rules no longer exist. Older firmware can't read version 3 files either, so flashing back also starts with an empty ACL. Builds that read version 3 but predate `anon` rules reject the whole file if it contains one, so delete `anon` rules before flashing back to such a build.
 
 **Errors:** `ERR: bad hex`, `ERR: bad payload type or route`, `ERR: full`, `ERR: no such entry`, `ERR: duplicate`, `ERR: all-wildcard rule`, `ERR: too broad, add a hop or >N`, `ERR: no such page`, `ERR: command too long`, or a usage line when the words after the rule aren't a valid `hN` / `>N`. If a change cannot be written to flash, the reply ends with ` (save failed)` and the change is lost on reboot.
 
