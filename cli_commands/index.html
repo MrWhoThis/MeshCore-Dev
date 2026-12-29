@@ -3869,9 +3869,10 @@
 <hr />
 <h2 id="forwarding-acl-repeater-only">Forwarding ACL (Repeater Only)</h2>
 <p>A blocklist that stops this repeater from <strong>re-transmitting</strong> matching packets, to keep a noisy sender off this repeater's airtime. Packets are still processed locally exactly as before (if this repeater is the destination it still receives them); only forwarding is suppressed, so no rule can lock you out of the repeater. Admin only; works from the serial console and from the apps' remote admin terminal.</p>
-<p>There are three kinds of rule. Every field that is not <code>*</code> must match for the rule to hit. Hex and keywords are case-insensitive.</p>
+<p>There are four kinds of rule. Every field that is not <code>*</code> must match for the rule to hit. Hex and keywords are case-insensitive.</p>
 <ul>
 <li><strong>Direct-message rules</strong>, <code>&lt;hop&gt; &lt;src&gt; &lt;dst&gt;</code>: checked against <code>REQ</code>, <code>RESPONSE</code>, <code>TXT_MSG</code> and <code>PATH</code> packets (those carry cleartext src/dst hashes).</li>
+<li><strong>Anonymous-request rules</strong>, <code>anon &lt;hop&gt; &lt;src&gt; &lt;dst&gt;</code>: checked against <code>ANON_REQ</code> packets only (repeater/room logins and other anonymous requests). These carry the destination hash and the sender's full public key in the clear; <code>src</code> is compared with the key's first byte.</li>
 <li><strong>Group rules</strong>, <code>grp &lt;hop&gt; &lt;chan&gt;</code>: checked against group text <strong>and</strong> group data packets (<code>GRP_TXT</code>, <code>GRP_DATA</code>). The sender of a group message is encrypted, so only the channel hash and the path are visible to a repeater.</li>
 <li><strong>Type rules</strong>, <code>type &lt;payload&gt; &lt;route&gt; [&lt;hop&gt;]</code>: checked against <strong>every</strong> packet, by payload type and route only.</li>
 </ul>
@@ -3893,12 +3894,12 @@
 <tr>
 <td><code>src</code></td>
 <td>2 hex chars or <code>*</code></td>
-<td>Source hash (first byte of the sender's public key). DM rules only.</td>
+<td>Source hash (first byte of the sender's public key). DM and anon rules only.</td>
 </tr>
 <tr>
 <td><code>dst</code></td>
 <td>2 hex chars or <code>*</code></td>
-<td>Destination hash. DM rules only.</td>
+<td>Destination hash. DM and anon rules only.</td>
 </tr>
 <tr>
 <td><code>chan</code></td>
@@ -3933,27 +3934,31 @@
 <p>This is deliberate: a sender cannot dodge a long rule by switching to a smaller hash size. The cost is that on smaller-hash packets the rule also hits other repeaters whose hash shares that prefix. Add <code>h2</code> (or <code>h3</code>) to pin a rule to one size.</p>
 <p><strong>Hop counts:</strong> <code>&gt;N</code> counts the repeaters that relayed the packet before this one, so the same rule catches more on repeaters far from where the traffic starts and less on ones close to it.</p>
 <p><strong>Scope:</strong>
-- DM and group rules never touch adverts, anonymous requests, ACKs, trace, control, multipart or raw packets. Type rules can, within the safety limits below.
+- DM and group rules never touch adverts, anonymous requests, ACKs, trace, control, multipart or raw packets. Anon rules only touch anonymous requests, so blocking all of a node's direct traffic takes a DM rule and an anon rule. Type rules can match any packet, within the safety limits below.
 - A hex <code>hop</code> only applies to flood packets that have been relayed at least once; <code>0</code> only to flood packets that have not. Neither ever matches direct-routed packets (their path is the route ahead, not behind).
 - Rules with <code>hop</code> = <code>*</code> and no <code>&gt;N</code> apply to both flood and direct packets.
 - Channel hashes are 1 byte, so unrelated channels can share a hash; a group rule hits all of them.
-- DM and group rules only check payload version 1 packets (the only version the firmware currently accepts). Type rules read only the packet header.
+- Source and destination hashes are 1 byte, so a rule also hits other nodes sharing that hash. Set as many of <code>hop</code>, <code>src</code> and <code>dst</code> as you can.
+- DM, anon and group rules only check payload version 1 packets (the only version the firmware currently accepts). Type rules read only the packet header.
 - Rules are checked after the repeater's other forwarding checks. For flood packets a hit is counted once per packet that would otherwise have been re-transmitted; for direct packets every reception counts, including duplicates of the same packet.</p>
 <p><strong>Safety limits:</strong>
-- All-wildcard rules (<code>* * *</code>, <code>grp * *</code>, <code>type * *</code>) are refused, whatever <code>hN</code> or <code>&gt;N</code> they carry (<code>type * *</code> with a hop or <code>&gt;N</code> is fine).
+- All-wildcard rules (<code>* * *</code>, <code>anon * * *</code>, <code>grp * *</code>, <code>type * *</code>) are refused, whatever <code>hN</code> or <code>&gt;N</code> they carry (<code>type * *</code> with a hop or <code>&gt;N</code> is fine).
 - Type rules for <code>ack</code>, <code>path</code>, <code>advert</code>, <code>trace</code> or <code>*</code> must also set a <code>hop</code> or <code>&gt;N</code>; a hash size alone doesn't count. Blocking those everywhere would break delivery confirmations, route discovery and node lists for everyone relaying through this repeater.
 - A type rule that can match direct packets (route <code>direct</code> or <code>*</code>, with no hop and no <code>&gt;N</code>) is accepted with a warning, <code>OK: &lt;n&gt; (warn: direct routes)</code>: it silently breaks every route that runs through this repeater.</p>
 <h3 id="add-a-rule">Add a rule</h3>
 <p><strong>Usage:</strong>
 - <code>acl add &lt;hop&gt; &lt;src&gt; &lt;dst&gt; [h1|h2|h3] [&gt;N]</code>
+- <code>acl add anon &lt;hop&gt; &lt;src&gt; &lt;dst&gt; [h1|h2|h3] [&gt;N]</code>
 - <code>acl add grp &lt;hop&gt; &lt;chan&gt; [h1|h2|h3] [&gt;N]</code>
 - <code>acl add type &lt;payload&gt; &lt;route&gt; [&lt;hop&gt;] [h1|h2|h3] [&gt;N]</code></p>
 <p><strong>Examples:</strong>
 - <code>acl add c8 08 7d</code> - block 08 → 7d traffic that entered the mesh via repeater <code>c8</code>
-- <code>acl add * 08 *</code> - block everything from source <code>08</code>
+- <code>acl add * 08 *</code> - block DM-type packets from source <code>08</code>
 - <code>acl add c8f2 * *</code> - block DM-type packets (<code>REQ</code>/<code>RESPONSE</code>/<code>TXT_MSG</code>/<code>PATH</code>) first relayed by repeater <code>c8f2</code>
 - <code>acl add 0 08 *</code> - block messages from <code>08</code> when it is our direct neighbour
 - <code>acl add c8 08 * &gt;3</code> - block messages from <code>08</code> first relayed by <code>c8</code>, once past 3 hops
+- <code>acl add anon c8 08 7d</code> - block logins and anonymous requests from <code>08</code> to <code>7d</code> first relayed by <code>c8</code>; other senders behind <code>c8</code> are unaffected
+- <code>acl add anon * 08 *</code> - block all anonymous requests from <code>08</code>
 - <code>acl add grp c8 11</code> - block channel <code>11</code> group messages that entered the mesh via repeater <code>c8</code>
 - <code>acl add grp c8f2a1 *</code> - block all group messages first relayed by repeater <code>c8f2a1</code>
 - <code>acl add grp 0 11</code> - block channel <code>11</code> group messages sent by a direct neighbour
@@ -3974,6 +3979,7 @@
 - <code>acl list [page]</code></p>
 <p><strong>Note:</strong> up to 4 rules per page, fewer when long type rules wouldn't fit the remote CLI's reply. Each line is:
 - <code>{n}:{hop}/{src}/{dst} h={hits}</code> for DM rules, e.g. <code>1:c8/08/7d h=12</code>
+- <code>{n}:anon {hop}/{src}/{dst} h={hits}</code> for anonymous-request rules, e.g. <code>6:anon c8/08/7d h=18</code>
 - <code>{n}:grp {hop}/#{chan} h={hits}</code> for group rules, e.g. <code>2:grp c8f2a1/#11 h=40</code>
 - <code>{n}:type {payload}/{route}/{hop} h={hits}</code> for type rules, e.g. <code>3:type txt/flood/* h=7</code></p>
 <p>A hash size and hop count are added at the end, e.g. <code>4:grp */#d1/h1/&gt;6 h=88</code> or <code>5:type txt/flood/*/h1/&gt;4 h=12</code>.</p>
@@ -3986,7 +3992,7 @@
 <p><strong>Usage:</strong>
 - <code>acl status</code> - e.g. <code>acl on, 3/32 entries, 42 hits</code>
 - <code>acl reset</code> - zero the hit counters</p>
-<p><strong>Note:</strong> Hit counters are kept in RAM only and reset on reboot. Rules and the on/off switch are saved to <code>/fwd_acl</code> (file version 3) after every change. On boot the repeater loads that file; if it is missing, corrupt or from older firmware (versions 1 and 2) the file is deleted and the repeater starts with an empty, disabled ACL. Rules from older firmware are not carried over: re-enter them with <code>acl add</code> and turn the ACL back <code>on</code> after flashing. A leftover <code>/fwd_acl_def</code> file from older firmware's build-time default rules is deleted at boot; build-time default rules no longer exist. Older firmware can't read version 3 files either, so flashing back also starts with an empty ACL.</p>
+<p><strong>Note:</strong> Hit counters are kept in RAM only and reset on reboot. Rules and the on/off switch are saved to <code>/fwd_acl</code> (file version 3) after every change. On boot the repeater loads that file; if it is missing, corrupt or from older firmware (versions 1 and 2) the file is deleted and the repeater starts with an empty, disabled ACL. Rules from older firmware are not carried over: re-enter them with <code>acl add</code> and turn the ACL back <code>on</code> after flashing. A leftover <code>/fwd_acl_def</code> file from older firmware's build-time default rules is deleted at boot; build-time default rules no longer exist. Older firmware can't read version 3 files either, so flashing back also starts with an empty ACL. Builds that read version 3 but predate <code>anon</code> rules reject the whole file if it contains one, so delete <code>anon</code> rules before flashing back to such a build.</p>
 <p><strong>Errors:</strong> <code>ERR: bad hex</code>, <code>ERR: bad payload type or route</code>, <code>ERR: full</code>, <code>ERR: no such entry</code>, <code>ERR: duplicate</code>, <code>ERR: all-wildcard rule</code>, <code>ERR: too broad, add a hop or &gt;N</code>, <code>ERR: no such page</code>, <code>ERR: command too long</code>, or a usage line when the words after the rule aren't a valid <code>hN</code> / <code>&gt;N</code>. If a change cannot be written to flash, the reply ends with <code>(save failed)</code> and the change is lost on reboot.</p>
 <hr />
 <h2 id="posts-room-server-only">Posts (Room Server Only)</h2>
