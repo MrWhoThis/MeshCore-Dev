@@ -17,7 +17,7 @@ static bool isNoHop(const AclEntry& e) {   // hop '*' (neither a hash nor zero-h
 }
 
 // A rule that matches (nearly) everything of its kind. Refused whatever hash size it carries.
-// DM and group rules need a hop, src or dst/channel; type rules need a payload, route, hop or '>N'.
+// DM, anon and group rules need a hop, src or dst/channel; type rules need a payload, route, hop or '>N'.
 static bool isWildcardAll(const AclEntry& e) {
   if (!isNoHop(e) || !(e.flags & ACL_FLAG_SRC_ANY) || !(e.flags & ACL_FLAG_DST_ANY)) return false;
   if (e.kind == ACL_KIND_TYPE) return e.minHops() == 0;
@@ -42,7 +42,7 @@ static bool isValidEntry(const AclEntry& e) {
   if (e.kind == ACL_KIND_TYPE) {
     if (!(e.flags & ACL_FLAG_SRC_ANY) && e.src > PH_TYPE_MASK) return false;
     if (!(e.flags & ACL_FLAG_DST_ANY) && e.dst != ACL_ROUTE_FLOOD && e.dst != ACL_ROUTE_DIRECT) return false;
-  } else if (e.kind != ACL_KIND_DM && e.kind != ACL_KIND_GRP) {
+  } else if (e.kind != ACL_KIND_DM && e.kind != ACL_KIND_GRP && e.kind != ACL_KIND_ANON) {
     return false;
   }
   return !isWildcardAll(e) && !isTooBroad(e);
@@ -60,6 +60,8 @@ bool aclMatches(const AclEntry& e, const mesh::Packet* pkt) {
     }
   } else {
     // DM kinds: cleartext dest/src hashes at payload[0] / payload[1]
+    // ANON kind: cleartext dest hash at payload[0], then the sender's full public key (its first
+    //            byte is the sender's hash, so payload[1] is the src here too)
     // GRP kind: cleartext channel hash at payload[0], sender is encrypted
     uint8_t min_len;
     switch (pkt->getPayloadType()) {
@@ -69,6 +71,10 @@ bool aclMatches(const AclEntry& e, const mesh::Packet* pkt) {
       case PAYLOAD_TYPE_PATH:
         if (e.kind != ACL_KIND_DM) return false;
         min_len = 2;
+        break;
+      case PAYLOAD_TYPE_ANON_REQ:
+        if (e.kind != ACL_KIND_ANON) return false;
+        min_len = 1 + PUB_KEY_SIZE;
         break;
       case PAYLOAD_TYPE_GRP_TXT:
       case PAYLOAD_TYPE_GRP_DATA:
@@ -302,6 +308,13 @@ bool ForwardACL::parseEntry(const char* hop, const char* src, const char* dst, A
   return true;
 }
 
+// same fields as a DM rule, but only for anonymous requests
+bool ForwardACL::parseAnonEntry(const char* hop, const char* src, const char* dst, AclEntry& out) {
+  if (!parseEntry(hop, src, dst, out)) return false;
+  out.kind = ACL_KIND_ANON;
+  return true;
+}
+
 // payload name, "0xN" / "0xNN", or two hex digits; value 0..15
 static bool parsePayloadType(const char* s, uint8_t& out) {
   for (int i = 0; i < 16; i++) {
@@ -402,7 +415,7 @@ void ForwardACL::formatEntry(const AclEntry& e, char* dest) {
     if (e.kind == ACL_KIND_GRP) {
       d += sprintf(d, "grp %s/#%s", hop, dst);
     } else {
-      d += sprintf(d, "%s/%s/%s", hop, src, dst);
+      d += sprintf(d, "%s%s/%s/%s", e.kind == ACL_KIND_ANON ? "anon " : "", hop, src, dst);
     }
   }
   if (e.hashSize()) d += sprintf(d, "/h%d", e.hashSize());
@@ -469,11 +482,16 @@ static bool isGrpKeyword(const char* s) {   // case-insensitive "grp"
   return equalsIgnoreCase(s, "grp");
 }
 
+static bool isAnonKeyword(const char* s) {  // case-insensitive "anon"
+  return equalsIgnoreCase(s, "anon");
+}
+
 static bool isTypeKeyword(const char* s) {  // case-insensitive "type"
   return equalsIgnoreCase(s, "type");
 }
 
-#define USAGE_DM   "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add type ..."
+#define USAGE_DM   "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add anon ... | add type ..."
+#define USAGE_ANON "ERR: usage acl add anon <hop> <src> <dst> [h1-3] [>N]"
 #define USAGE_GRP  "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]"
 #define USAGE_TYPE "ERR: usage acl add type <payload> <route> [<hop>] [h1-3] [>N]"
 
@@ -514,6 +532,11 @@ bool ForwardACL::handleCommand(const char* args, char* reply) {
       if (argc < 4) { strcpy(reply, USAGE_GRP); return false; }
       if (!parseGroupEntry(argv[2], argv[3], e)) { strcpy(reply, "ERR: bad hex"); return false; }
       if (!parseLimits(&argv[4], argc - 4, e)) { strcpy(reply, USAGE_GRP); return false; }
+    } else if (argc >= 2 && isAnonKeyword(argv[1])) {
+      // add anon <hop> <src> <dst> [hN] [>N]
+      if (argc < 5) { strcpy(reply, USAGE_ANON); return false; }
+      if (!parseAnonEntry(argv[2], argv[3], argv[4], e)) { strcpy(reply, "ERR: bad hex"); return false; }
+      if (!parseLimits(&argv[5], argc - 5, e)) { strcpy(reply, USAGE_ANON); return false; }
     } else {
       // add <hop> <src> <dst> [hN] [>N]
       if (argc < 4) { strcpy(reply, USAGE_DM); return false; }

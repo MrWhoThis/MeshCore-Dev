@@ -261,7 +261,7 @@ TEST(ForwardACL, CorruptFileGivesEmptyDisabled) {
   // v3 entry at offset 7: hop[3] | hop_len(10) | kind(11) | src(12) | dst(13) | flags(14) | limits(15)
   memcpy(buf, good, len); buf[10] = 7;   check_bad(buf, len);       // bad hop_len
   memcpy(buf, good, len); buf[10] = 0; buf[14] = 3; check_bad(buf, len);  // all-wildcard entry
-  memcpy(buf, good, len); buf[11] = 3;   check_bad(buf, len);       // unknown kind
+  memcpy(buf, good, len); buf[11] = 4;   check_bad(buf, len);       // unknown kind
   memcpy(buf, good, len); buf[11] = ACL_KIND_TYPE; buf[12] = 0x10; check_bad(buf, len);  // payload type > 15
   memcpy(buf, good, len); buf[11] = ACL_KIND_GRP; check_bad(buf, len);   // grp rule with a src
   memcpy(buf, good, len); buf[14] = 0x80; check_bad(buf, len);      // unknown flag
@@ -455,7 +455,7 @@ TEST(ForwardACLCli, GroupCommands) {
   EXPECT_FALSE(acl.handleCommand("add grp c8", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
   EXPECT_FALSE(acl.handleCommand("add grp c8 7d 01", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
   EXPECT_FALSE(acl.handleCommand("add grp", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
-  EXPECT_FALSE(acl.handleCommand("add c8 7d", reply)); EXPECT_STREQ(reply, "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add type ...");
+  EXPECT_FALSE(acl.handleCommand("add c8 7d", reply)); EXPECT_STREQ(reply, "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add anon ... | add type ...");
   EXPECT_FALSE(acl.handleCommand("add grp zz 7d", reply)); EXPECT_STREQ(reply, "ERR: bad hex");
   EXPECT_FALSE(acl.handleCommand("add grp c8 7dd", reply)); EXPECT_STREQ(reply, "ERR: bad hex");
   EXPECT_FALSE(acl.handleCommand("add grp c8f2a1b3 7d", reply)); EXPECT_STREQ(reply, "ERR: bad hex");
@@ -712,7 +712,7 @@ TEST(ForwardACLCli, ParserRefusals) {
     EXPECT_EQ(addReply(acl, cmd), usage_type) << cmd;
   }
   EXPECT_EQ(addReply(acl, "add grp c8 d1 h1 >6 x"), "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
-  EXPECT_EQ(addReply(acl, "add c8 08 7d h5"), "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add type ...");
+  EXPECT_EQ(addReply(acl, "add c8 08 7d h5"), "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add anon ... | add type ...");
   EXPECT_EQ(acl.getCount(), 5);
   // limits are part of a rule's identity
   EXPECT_EQ(addReply(acl, "add grp b5 d1"), "OK: 6");
@@ -836,6 +836,100 @@ TEST(ForwardACLFile, OldFilesAreDropped) {
     EXPECT_FALSE(acl.deserialise(f.data(), f.size()));
     EXPECT_EQ(acl.getCount(), 0);
   }
+}
+
+// ---- anon rules (ANON_REQ): dest hash, then the sender's full public key ----
+
+// as sent on the wire: dest hash(1) | sender pub_key(32) | MAC(2) | one cipher block(16)
+static Packet anonPacket(uint8_t src, uint8_t dst, uint8_t route = ROUTE_TYPE_FLOOD, uint8_t size = 1, uint8_t hops = 3) {
+  Packet p = makePkt(route, PAYLOAD_TYPE_ANON_REQ, size, hops);
+  memset(p.payload, 0xee, sizeof(p.payload));
+  p.payload[0] = dst;
+  p.payload[1] = src;
+  p.payload_len = 1 + PUB_KEY_SIZE + 2 + 16;
+  return p;
+}
+
+TEST(ForwardACLAnon, BlocksOnlyThatSenderAndDestination) {
+  ForwardACL acl;
+  EXPECT_EQ(addReply(acl, "add anon c8 08 7d"), "OK: 1");
+  acl.setEnabled(true);
+  Packet hit = anonPacket(0x08, 0x7d), other_src = anonPacket(0x09, 0x7d), other_dst = anonPacket(0x08, 0x7e);
+  Packet swapped = anonPacket(0x7d, 0x08);
+  EXPECT_TRUE(acl.shouldBlock(&hit));
+  EXPECT_FALSE(acl.shouldBlock(&other_src));   // another sender behind the same first hop
+  EXPECT_FALSE(acl.shouldBlock(&other_dst));
+  EXPECT_FALSE(acl.shouldBlock(&swapped));
+  EXPECT_EQ(acl.getHits(0), 1u);
+
+  EXPECT_TRUE(blockedByCmd("add ANON * 08 *", hit));
+  EXPECT_FALSE(blockedByCmd("add anon * 08 *", other_src));
+  EXPECT_TRUE(blockedByCmd("add anon * * 7d", other_src));
+  EXPECT_TRUE(blockedByCmd("add anon c8 * *", other_src));
+  EXPECT_FALSE(blockedByCmd("add anon c9 08 7d", hit));
+}
+
+TEST(ForwardACLAnon, KindsDoNotCrossMatch) {
+  // rules written before anon rules existed must not start blocking logins
+  Packet anon = anonPacket(0x08, 0x7d);
+  for (const char* cmd : { "add c8 08 7d", "add c8 * *", "add * 08 *", "add grp c8 7d", "add grp c8 *" }) {
+    EXPECT_FALSE(blockedByCmd(cmd, anon)) << cmd;
+  }
+  for (int t = 0; t < 16; t++) {
+    Packet p = anonPacket(0x08, 0x7d);
+    p.header = ROUTE_TYPE_FLOOD | (t << PH_TYPE_SHIFT);
+    EXPECT_EQ(blockedByCmd("add anon c8 08 7d", p), t == PAYLOAD_TYPE_ANON_REQ) << t;
+  }
+}
+
+TEST(ForwardACLAnon, HopLimitsAndRoutes) {
+  EXPECT_TRUE(blockedByCmd("add anon 0 08 7d", anonPacket(0x08, 0x7d, ROUTE_TYPE_FLOOD, 1, 0)));
+  EXPECT_FALSE(blockedByCmd("add anon 0 08 7d", anonPacket(0x08, 0x7d)));
+  EXPECT_TRUE(blockedByCmd("add anon c8f2a1 08 7d h3", anonPacket(0x08, 0x7d, ROUTE_TYPE_FLOOD, 3)));
+  EXPECT_FALSE(blockedByCmd("add anon c8f2a1 08 7d h3", anonPacket(0x08, 0x7d, ROUTE_TYPE_FLOOD, 1)));
+  EXPECT_FALSE(blockedByCmd("add anon * 08 7d >3", anonPacket(0x08, 0x7d, ROUTE_TYPE_FLOOD, 1, 3)));
+  EXPECT_TRUE(blockedByCmd("add anon * 08 7d >3", anonPacket(0x08, 0x7d, ROUTE_TYPE_FLOOD, 1, 4)));
+  EXPECT_TRUE(blockedByCmd("add anon c8 08 7d", anonPacket(0x08, 0x7d, ROUTE_TYPE_TRANSPORT_FLOOD)));
+  // direct: like DM rules, only without a hop or '>N'
+  EXPECT_TRUE(blockedByCmd("add anon * 08 7d", anonPacket(0x08, 0x7d, ROUTE_TYPE_DIRECT)));
+  EXPECT_FALSE(blockedByCmd("add anon c8 08 7d", anonPacket(0x08, 0x7d, ROUTE_TYPE_DIRECT)));
+}
+
+TEST(ForwardACLAnon, VersionAndShortPayload) {
+  Packet p = anonPacket(0x08, 0x7d);
+  p.payload_len = 1 + PUB_KEY_SIZE;
+  EXPECT_TRUE(blockedByCmd("add anon c8 08 7d", p));
+  p.payload_len--;   // truncated public key
+  EXPECT_FALSE(blockedByCmd("add anon c8 08 7d", p));
+  p = anonPacket(0x08, 0x7d);
+  p.header |= (PAYLOAD_VER_2 << PH_VER_SHIFT);
+  EXPECT_FALSE(blockedByCmd("add anon c8 08 7d", p));
+}
+
+TEST(ForwardACLAnon, CliListAndRoundTrip) {
+  ForwardACL acl;
+  const char* usage = "ERR: usage acl add anon <hop> <src> <dst> [h1-3] [>N]";
+  for (const char* cmd : { "add anon", "add anon c8 08", "add anon c8 08 7d h4", "add anon c8 08 7d >3 h1" }) {
+    EXPECT_EQ(addReply(acl, cmd), usage) << cmd;
+  }
+  EXPECT_EQ(addReply(acl, "add anon zz 08 7d"), "ERR: bad hex");
+  EXPECT_EQ(addReply(acl, "add anon c8 0808 7d"), "ERR: bad hex");
+  EXPECT_EQ(addReply(acl, "add anon * * *"), "ERR: all-wildcard rule");
+  EXPECT_EQ(addReply(acl, "add anon * * * h1 >3"), "ERR: all-wildcard rule");
+
+  EXPECT_EQ(addReply(acl, "add c8 08 7d"), "OK: 1");
+  EXPECT_EQ(addReply(acl, "add anon c8 08 7d"), "OK: 2");   // not a duplicate of the DM rule
+  EXPECT_EQ(addReply(acl, "add anon C8 08 7D"), "ERR: duplicate");
+  EXPECT_EQ(addReply(acl, "add anon c8f2a1 * 7d h3 >63"), "OK: 3");
+
+  uint8_t buf[ForwardACL::MAX_SERIALISED_SIZE];
+  size_t len = acl.serialise(buf, sizeof(buf));
+  EXPECT_EQ(buf[4], 3);   // same file version: existing rules survive the update
+  ForwardACL b;
+  ASSERT_TRUE(b.deserialise(buf, len));
+  char reply[160];
+  b.handleCommand("list", reply);
+  EXPECT_STREQ(reply, "1:c8/08/7d h=0\n2:anon c8/08/7d h=0\n3:anon c8f2a1/*/7d/h3/>63 h=0");
 }
 
 int main(int argc, char** argv) {

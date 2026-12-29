@@ -29,6 +29,7 @@
 #define ACL_KIND_DM           0      // REQ / RESPONSE / TXT_MSG / PATH: match on dst/src hashes
 #define ACL_KIND_GRP          1      // GRP_TXT / GRP_DATA: 'dst' holds the channel hash, 'src' unused
 #define ACL_KIND_TYPE         2      // any payload: 'src' holds the payload type, 'dst' the route (ACL_ROUTE_*)
+#define ACL_KIND_ANON         3      // ANON_REQ: match on dst hash and first byte of the sender's public key
 
 #define ACL_ROUTE_FLOOD       0      // plain or transport (region-scoped) flood
 #define ACL_ROUTE_DIRECT      1      // plain or transport direct
@@ -105,6 +106,7 @@ public:
   bool handleCommand(const char* args, char* reply);
 
   static bool parseEntry(const char* hop, const char* src, const char* dst, AclEntry& out);
+  static bool parseAnonEntry(const char* hop, const char* src, const char* dst, AclEntry& out);
   static bool parseGroupEntry(const char* hop, const char* chan, AclEntry& out);
   static bool parseTypeEntry(const char* payload, const char* route, const char* hop, AclEntry& out);  // hop may be NULL
   // optional "h1".."h3" then ">N" (1..63), in that order, each at most once; adds them to out.limits
@@ -113,7 +115,7 @@ public:
   // true if a type rule (no hop, no '>N') can match direct packets: 'acl add' warns about these
   static bool matchesDirectRoutes(const AclEntry& e);
 
-  // e.g. "c8/08/7d", "c8f2a1/*/7d/h1", "grp c8/#11/>6", "type txt/flood/*/h1/>4". 'dest' needs FORMAT_MAX bytes.
+  // e.g. "c8/08/7d", "c8f2a1/*/7d/h1", "grp c8/#11/>6", "anon c8/08/7d", "type txt/flood/*/h1/>4". 'dest' needs FORMAT_MAX bytes.
   static const size_t FORMAT_MAX = 40;
   static void formatEntry(const AclEntry& e, char* dest);
 };

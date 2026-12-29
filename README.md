@@ -12,7 +12,7 @@ This fork adds a small, opt-in **forwarding ACL** to the Simple Repeater. Operat
 
 - Packets addressed to the repeater itself are still received and processed normally. Only forwarding is suppressed.
 - The ACL is **off by default**. A repeater flashed with this firmware forwards exactly like stock v1.19.0 until an admin adds rules and runs `acl on`. No rules are built into the firmware.
-- Direct-message rules check `REQ`, `RESPONSE`, `TXT_MSG` and `PATH` packets, which carry cleartext source and destination hashes. Group rules (`acl add grp <hop> <chan>`) check channel/group messages by channel hash and first hop, since their sender is encrypted. Type rules (`acl add type <payload> <route>`) match any packet by payload type and route, within safety limits that keep acks, paths, adverts and traces flowing.
+- Direct-message rules check `REQ`, `RESPONSE`, `TXT_MSG` and `PATH` packets, which carry cleartext source and destination hashes. Group rules (`acl add grp <hop> <chan>`) check channel/group messages by channel hash and first hop, since their sender is encrypted. Anonymous-request rules (`acl add anon <hop> <src> <dst>`) do the same for `ANON_REQ` packets (logins and other anonymous requests), by sender and destination. Type rules (`acl add type <payload> <route>`) match any packet by payload type and route, within safety limits that keep acks, paths, adverts and traces flowing.
 - Any rule can be narrowed to one path hash size (`h1`, `h2`, `h3`) and to packets past a hop count (`>N`).
 
 ## Quick start (repeater admin CLI)
@@ -21,9 +21,10 @@ This fork adds a small, opt-in **forwarding ACL** to the Simple Repeater. Operat
 acl add * 08 *        # stop forwarding anything from source hash 08
 acl add c8 * *        # stop forwarding DM-type traffic first relayed by repeater c8
 acl add grp c8 11     # stop forwarding channel 11 group messages first relayed by c8
+acl add anon c8 08 7d # stop forwarding logins/anonymous requests from 08 to 7d first relayed by c8
 acl on                # enable filtering (rules are saved to flash)
 acl list              # show rules with hit counters
-acl status            # e.g. "acl on, 2/32 entries, 42 hits"
+acl status            # e.g. "acl on, 4/32 entries, 42 hits"
 ```
 
 ## Group message filter
