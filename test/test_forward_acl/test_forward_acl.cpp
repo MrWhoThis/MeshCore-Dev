@@ -261,7 +261,7 @@ TEST(ForwardACL, CorruptFileGivesEmptyDisabled) {
   // v3 entry at offset 7: hop[3] | hop_len(10) | kind(11) | src(12) | dst(13) | flags(14) | limits(15)
   memcpy(buf, good, len); buf[10] = 7;   check_bad(buf, len);       // bad hop_len
   memcpy(buf, good, len); buf[10] = 0; buf[14] = 3; check_bad(buf, len);  // all-wildcard entry
-  memcpy(buf, good, len); buf[11] = 4;   check_bad(buf, len);       // unknown kind
+  memcpy(buf, good, len); buf[11] = 5;   check_bad(buf, len);       // unknown kind
   memcpy(buf, good, len); buf[11] = ACL_KIND_TYPE; buf[12] = 0x10; check_bad(buf, len);  // payload type > 15
   memcpy(buf, good, len); buf[11] = ACL_KIND_GRP; check_bad(buf, len);   // grp rule with a src
   memcpy(buf, good, len); buf[14] = 0x80; check_bad(buf, len);      // unknown flag
@@ -455,7 +455,7 @@ TEST(ForwardACLCli, GroupCommands) {
   EXPECT_FALSE(acl.handleCommand("add grp c8", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
   EXPECT_FALSE(acl.handleCommand("add grp c8 7d 01", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
   EXPECT_FALSE(acl.handleCommand("add grp", reply)); EXPECT_STREQ(reply, "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
-  EXPECT_FALSE(acl.handleCommand("add c8 7d", reply)); EXPECT_STREQ(reply, "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add anon ... | add type ...");
+  EXPECT_FALSE(acl.handleCommand("add c8 7d", reply)); EXPECT_STREQ(reply, "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add anon ... | add advert ... | add type ...");
   EXPECT_FALSE(acl.handleCommand("add grp zz 7d", reply)); EXPECT_STREQ(reply, "ERR: bad hex");
   EXPECT_FALSE(acl.handleCommand("add grp c8 7dd", reply)); EXPECT_STREQ(reply, "ERR: bad hex");
   EXPECT_FALSE(acl.handleCommand("add grp c8f2a1b3 7d", reply)); EXPECT_STREQ(reply, "ERR: bad hex");
@@ -712,7 +712,7 @@ TEST(ForwardACLCli, ParserRefusals) {
     EXPECT_EQ(addReply(acl, cmd), usage_type) << cmd;
   }
   EXPECT_EQ(addReply(acl, "add grp c8 d1 h1 >6 x"), "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]");
-  EXPECT_EQ(addReply(acl, "add c8 08 7d h5"), "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add anon ... | add type ...");
+  EXPECT_EQ(addReply(acl, "add c8 08 7d h5"), "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add anon ... | add advert ... | add type ...");
   EXPECT_EQ(acl.getCount(), 5);
   // limits are part of a rule's identity
   EXPECT_EQ(addReply(acl, "add grp b5 d1"), "OK: 6");
@@ -930,6 +930,99 @@ TEST(ForwardACLAnon, CliListAndRoundTrip) {
   char reply[160];
   b.handleCommand("list", reply);
   EXPECT_STREQ(reply, "1:c8/08/7d h=0\n2:anon c8/08/7d h=0\n3:anon c8f2a1/*/7d/h3/>63 h=0");
+}
+
+// ---- advert rules (ADVERT): advertiser's public key prefix ----
+
+// as sent on the wire: pub_key(32) | timestamp(4) | signature(64) | app data
+static Packet advertPacket(uint8_t k0, uint8_t k1, uint8_t k2, uint8_t route = ROUTE_TYPE_FLOOD, uint8_t size = 1, uint8_t hops = 7) {
+  Packet p = makePkt(route, PAYLOAD_TYPE_ADVERT, size, hops);
+  memset(p.payload, 0xee, sizeof(p.payload));
+  p.payload[0] = k0;
+  p.payload[1] = k1;
+  p.payload[2] = k2;
+  p.payload_len = PUB_KEY_SIZE + 4 + SIGNATURE_SIZE + 10;
+  return p;
+}
+
+TEST(ForwardACLAdvert, PrefixLengths) {
+  Packet hit = advertPacket(0xf0, 0xc9, 0xe7);
+  Packet same1 = advertPacket(0xf0, 0x11, 0xe7), same2 = advertPacket(0xf0, 0xc9, 0x11), other = advertPacket(0xf1, 0xc9, 0xe7);
+  for (const char* cmd : { "add advert f0", "add advert f0c9", "add advert f0c9e7", "add ADVERT F0C9E7" }) {
+    EXPECT_TRUE(blockedByCmd(cmd, hit)) << cmd;
+    EXPECT_FALSE(blockedByCmd(cmd, other)) << cmd;
+  }
+  EXPECT_TRUE(blockedByCmd("add advert f0", same1));      // 1 byte: collateral
+  EXPECT_FALSE(blockedByCmd("add advert f0c9", same1));
+  EXPECT_TRUE(blockedByCmd("add advert f0c9", same2));
+  EXPECT_FALSE(blockedByCmd("add advert f0c9e7", same2));
+}
+
+TEST(ForwardACLAdvert, PrefixIsNotAFirstHop) {
+  // the first path entry is c8 / c8f2a1 and plays no part, whatever the path hash size
+  EXPECT_FALSE(blockedByCmd("add advert c8", advertPacket(0xf0, 0xc9, 0xe7)));
+  EXPECT_FALSE(blockedByCmd("add advert c8f2a1", advertPacket(0xf0, 0xc9, 0xe7, ROUTE_TYPE_FLOOD, 3)));
+  EXPECT_FALSE(blockedByCmd("add advert f0c9e7", advertPacket(0xf0, 0x11, 0x22, ROUTE_TYPE_FLOOD, 1)));
+}
+
+TEST(ForwardACLAdvert, HopLimitsAndRoutes) {
+  EXPECT_FALSE(blockedByCmd("add advert f0c9e7 >3", advertPacket(0xf0, 0xc9, 0xe7, ROUTE_TYPE_FLOOD, 1, 3)));
+  EXPECT_TRUE(blockedByCmd("add advert f0c9e7 >3", advertPacket(0xf0, 0xc9, 0xe7, ROUTE_TYPE_FLOOD, 1, 4)));
+  EXPECT_TRUE(blockedByCmd("add advert f0c9e7", advertPacket(0xf0, 0xc9, 0xe7, ROUTE_TYPE_FLOOD, 1, 0)));
+  EXPECT_TRUE(blockedByCmd("add advert f0c9e7", advertPacket(0xf0, 0xc9, 0xe7, ROUTE_TYPE_TRANSPORT_FLOOD)));
+  EXPECT_TRUE(blockedByCmd("add advert f0c9e7", advertPacket(0xf0, 0xc9, 0xe7, ROUTE_TYPE_DIRECT)));
+  EXPECT_FALSE(blockedByCmd("add advert f0c9e7 >3", advertPacket(0xf0, 0xc9, 0xe7, ROUTE_TYPE_DIRECT)));
+  EXPECT_TRUE(blockedByCmd("add advert f0c9e7 h2", advertPacket(0xf0, 0xc9, 0xe7, ROUTE_TYPE_FLOOD, 2)));
+  EXPECT_FALSE(blockedByCmd("add advert f0c9e7 h2", advertPacket(0xf0, 0xc9, 0xe7, ROUTE_TYPE_FLOOD, 1)));
+}
+
+TEST(ForwardACLAdvert, OnlyValidAdverts) {
+  for (uint8_t t = 0; t < 16; t++) {
+    Packet p = advertPacket(0xf0, 0xc9, 0xe7);
+    p.header = ROUTE_TYPE_FLOOD | (t << PH_TYPE_SHIFT);
+    EXPECT_EQ(blockedByCmd("add advert f0c9e7", p), t == PAYLOAD_TYPE_ADVERT) << (int)t;
+  }
+  Packet p = advertPacket(0xf0, 0xc9, 0xe7);
+  for (const char* cmd : { "add * f0 *", "add anon * f0 *", "add grp * f0" }) EXPECT_FALSE(blockedByCmd(cmd, p)) << cmd;
+  p.header |= PAYLOAD_VER_2 << PH_VER_SHIFT;
+  EXPECT_FALSE(blockedByCmd("add advert f0c9e7", p));
+  p = advertPacket(0xf0, 0xc9, 0xe7);
+  p.payload_len = PUB_KEY_SIZE + 4 + SIGNATURE_SIZE;      // no app data: still a valid advert
+  EXPECT_TRUE(blockedByCmd("add advert f0c9e7", p));
+  p.payload_len--;
+  EXPECT_FALSE(blockedByCmd("add advert f0c9e7", p));
+}
+
+TEST(ForwardACLAdvert, CliListAndRoundTrip) {
+  ForwardACL acl;
+  const char* usage = "ERR: usage acl add advert <key prefix> [h1-3] [>N]";
+  for (const char* cmd : { "add advert", "add advert f0 h4", "add advert f0 >3 h1", "add advert f0 c8" }) {
+    EXPECT_EQ(addReply(acl, cmd), usage) << cmd;
+  }
+  for (const char* cmd : { "add advert *", "add advert 0", "add advert f0c", "add advert zz", "add advert f0c9e7f4", "add advert >3" }) {
+    EXPECT_EQ(addReply(acl, cmd), "ERR: bad key prefix, use 2, 4 or 6 hex chars") << cmd;
+  }
+  EXPECT_EQ(acl.getCount(), 0);
+  EXPECT_EQ(addReply(acl, "add c8 08 7d"), "OK: 1");
+  EXPECT_EQ(addReply(acl, "add advert f0c9e7 >3"), "OK: 2");
+  EXPECT_EQ(addReply(acl, "add advert F0C9E7 >3"), "ERR: duplicate");
+  EXPECT_EQ(addReply(acl, "add advert f0"), "OK: 3");
+  acl.setEnabled(true);
+
+  uint8_t buf[ForwardACL::MAX_SERIALISED_SIZE];
+  size_t len = acl.serialise(buf, sizeof(buf));
+  EXPECT_EQ(buf[4], 3);   // same file version: existing rules survive the update
+  ForwardACL b;
+  ASSERT_TRUE(b.deserialise(buf, len));
+  EXPECT_TRUE(b.isEnabled());
+  char reply[160];
+  b.handleCommand("list", reply);
+  EXPECT_STREQ(reply, "1:c8/08/7d h=0\n2:advert f0c9e7/>3 h=0\n3:advert f0 h=0");
+
+  // entry 2 starts at offset 16: hop[3] | hop_len(19) | kind(20) | src(21) | dst(22) | flags(23)
+  uint8_t bad[ForwardACL::MAX_SERIALISED_SIZE];
+  memcpy(bad, buf, len); bad[19] = 0; EXPECT_FALSE(b.deserialise(bad, len));   // no prefix
+  memcpy(bad, buf, len); bad[23] = 0; EXPECT_FALSE(b.deserialise(bad, len));   // src/dst conditions
 }
 
 int main(int argc, char** argv) {
