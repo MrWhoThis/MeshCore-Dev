@@ -39,7 +39,9 @@ static bool isValidEntry(const AclEntry& e) {
   if (e.flags & ~(ACL_FLAG_SRC_ANY | ACL_FLAG_DST_ANY | ACL_FLAG_HOP_ZERO)) return false;
   if ((e.flags & ACL_FLAG_HOP_ZERO) && e.hop_len != 0) return false;
   if (e.kind == ACL_KIND_GRP && !(e.flags & ACL_FLAG_SRC_ANY)) return false;   // group packets carry no src
-  if (e.kind == ACL_KIND_TYPE) {
+  if (e.kind == ACL_KIND_ADVERT) {   // a key prefix and nothing else
+    if (e.hop_len == 0 || e.flags != (ACL_FLAG_SRC_ANY | ACL_FLAG_DST_ANY)) return false;
+  } else if (e.kind == ACL_KIND_TYPE) {
     if (!(e.flags & ACL_FLAG_SRC_ANY) && e.src > PH_TYPE_MASK) return false;
     if (!(e.flags & ACL_FLAG_DST_ANY) && e.dst != ACL_ROUTE_FLOOD && e.dst != ACL_ROUTE_DIRECT) return false;
   } else if (e.kind != ACL_KIND_DM && e.kind != ACL_KIND_GRP && e.kind != ACL_KIND_ANON) {
@@ -51,7 +53,13 @@ static bool isValidEntry(const AclEntry& e) {
 bool aclMatches(const AclEntry& e, const mesh::Packet* pkt) {
   if (isWildcardAll(e)) return false;   // never block everything (defensive, CLI rejects these)
 
-  if (e.kind == ACL_KIND_TYPE) {
+  if (e.kind == ACL_KIND_ADVERT) {
+    // cleartext payload: public key(32) | timestamp(4) | signature(64) | app data
+    if (pkt->getPayloadType() != PAYLOAD_TYPE_ADVERT) return false;
+    if (pkt->getPayloadVer() != PAYLOAD_VER_1) return false;
+    if (pkt->payload_len < PUB_KEY_SIZE + 4 + SIGNATURE_SIZE) return false;
+    if (e.hop_len == 0 || memcmp(pkt->payload, e.hop, e.hop_len) != 0) return false;
+  } else if (e.kind == ACL_KIND_TYPE) {
     // only header fields: payload type and route
     if (!(e.flags & ACL_FLAG_SRC_ANY) && pkt->getPayloadType() != e.src) return false;
     if (!(e.flags & ACL_FLAG_DST_ANY)) {
@@ -91,7 +99,9 @@ bool aclMatches(const AclEntry& e, const mesh::Packet* pkt) {
     if (!(e.flags & ACL_FLAG_SRC_ANY) && pkt->payload[1] != e.src) return false;
   }
 
-  if (e.flags & ACL_FLAG_HOP_ZERO) {
+  if (e.kind == ACL_KIND_ADVERT) {
+    // 'hop' was the key prefix, there is no first-hop condition
+  } else if (e.flags & ACL_FLAG_HOP_ZERO) {
     // heard straight from the originator: flood packet nobody has relayed yet
     if (!pkt->isRouteFlood()) return false;
     if (pkt->getPathHashCount() != 0) return false;
@@ -315,6 +325,16 @@ bool ForwardACL::parseAnonEntry(const char* hop, const char* src, const char* ds
   return true;
 }
 
+bool ForwardACL::parseAdvertEntry(const char* prefix, AclEntry& out) {
+  memset(&out, 0, sizeof(out));
+  out.kind = ACL_KIND_ADVERT;
+  out.flags = ACL_FLAG_SRC_ANY | ACL_FLAG_DST_ANY;
+  for (int n = 1; n <= FWD_ACL_MAX_HOP_LEN; n++) {
+    if (parseHexExact(prefix, out.hop, n)) { out.hop_len = n; return true; }
+  }
+  return false;
+}
+
 // payload name, "0xN" / "0xNN", or two hex digits; value 0..15
 static bool parsePayloadType(const char* s, uint8_t& out) {
   for (int i = 0; i < 16; i++) {
@@ -403,7 +423,9 @@ void ForwardACL::formatEntry(const AclEntry& e, char* dest) {
   char hop[2 * FWD_ACL_MAX_HOP_LEN + 1], src[8], dst[8];
   formatHop(e, hop);
   char* d = dest;
-  if (e.kind == ACL_KIND_TYPE) {
+  if (e.kind == ACL_KIND_ADVERT) {
+    d += sprintf(d, "advert %s", hop);
+  } else if (e.kind == ACL_KIND_TYPE) {
     if (e.flags & ACL_FLAG_SRC_ANY) strcpy(src, "*");
     else if (e.src < 16 && PAYLOAD_NAMES[e.src]) strcpy(src, PAYLOAD_NAMES[e.src]);
     else sprintf(src, "0x%02x", e.src);
@@ -490,8 +512,13 @@ static bool isTypeKeyword(const char* s) {  // case-insensitive "type"
   return equalsIgnoreCase(s, "type");
 }
 
-#define USAGE_DM   "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add anon ... | add type ..."
+static bool isAdvertKeyword(const char* s) {  // case-insensitive "advert"
+  return equalsIgnoreCase(s, "advert");
+}
+
+#define USAGE_DM   "ERR: usage acl add <hop> <src> <dst> [h1-3] [>N] | add grp ... | add anon ... | add advert ... | add type ..."
 #define USAGE_ANON "ERR: usage acl add anon <hop> <src> <dst> [h1-3] [>N]"
+#define USAGE_ADVERT "ERR: usage acl add advert <key prefix> [h1-3] [>N]"
 #define USAGE_GRP  "ERR: usage acl add grp <hop> <chan> [h1-3] [>N]"
 #define USAGE_TYPE "ERR: usage acl add type <payload> <route> [<hop>] [h1-3] [>N]"
 
@@ -537,6 +564,11 @@ bool ForwardACL::handleCommand(const char* args, char* reply) {
       if (argc < 5) { strcpy(reply, USAGE_ANON); return false; }
       if (!parseAnonEntry(argv[2], argv[3], argv[4], e)) { strcpy(reply, "ERR: bad hex"); return false; }
       if (!parseLimits(&argv[5], argc - 5, e)) { strcpy(reply, USAGE_ANON); return false; }
+    } else if (argc >= 2 && isAdvertKeyword(argv[1])) {
+      // add advert <prefix> [hN] [>N]
+      if (argc < 3) { strcpy(reply, USAGE_ADVERT); return false; }
+      if (!parseAdvertEntry(argv[2], e)) { strcpy(reply, "ERR: bad key prefix, use 2, 4 or 6 hex chars"); return false; }
+      if (!parseLimits(&argv[3], argc - 3, e)) { strcpy(reply, USAGE_ADVERT); return false; }
     } else {
       // add <hop> <src> <dst> [hN] [>N]
       if (argc < 4) { strcpy(reply, USAGE_DM); return false; }

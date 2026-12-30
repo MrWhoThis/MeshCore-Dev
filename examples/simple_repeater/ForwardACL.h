@@ -22,14 +22,15 @@
 #define FWD_ACL_REPLY_MAX     160    // CLI reply buffer size, including the terminating NUL
 #define FWD_ACL_MAX_HOP_LEN   3      // path hashes are 1..3 bytes (size 4 is reserved)
 
-#define ACL_FLAG_SRC_ANY      0x01   // src (payload type, for ACL_KIND_TYPE) is wildcard (always set for ACL_KIND_GRP)
-#define ACL_FLAG_DST_ANY      0x02   // dst (channel for ACL_KIND_GRP, route for ACL_KIND_TYPE) is wildcard
+#define ACL_FLAG_SRC_ANY      0x01   // src (payload type, for ACL_KIND_TYPE) is wildcard (always set for ACL_KIND_GRP and _ADVERT)
+#define ACL_FLAG_DST_ANY      0x02   // dst (channel for ACL_KIND_GRP, route for ACL_KIND_TYPE) is wildcard (always set for _ADVERT)
 #define ACL_FLAG_HOP_ZERO     0x04   // hop '0': flood packet heard straight from its originator (empty path)
 
 #define ACL_KIND_DM           0      // REQ / RESPONSE / TXT_MSG / PATH: match on dst/src hashes
 #define ACL_KIND_GRP          1      // GRP_TXT / GRP_DATA: 'dst' holds the channel hash, 'src' unused
 #define ACL_KIND_TYPE         2      // any payload: 'src' holds the payload type, 'dst' the route (ACL_ROUTE_*)
 #define ACL_KIND_ANON         3      // ANON_REQ: match on dst hash and first byte of the sender's public key
+#define ACL_KIND_ADVERT       4      // ADVERT: 'hop' holds the first 1..3 bytes of the advertiser's public key
 
 #define ACL_ROUTE_FLOOD       0      // plain or transport (region-scoped) flood
 #define ACL_ROUTE_DIRECT      1      // plain or transport direct
@@ -41,8 +42,8 @@
 #define ACL_LIMIT_SIZE_SHIFT  6
 
 struct AclEntry {
-  uint8_t hop[FWD_ACL_MAX_HOP_LEN];
-  uint8_t hop_len;   // 0 = wildcard (or zero-hop, see ACL_FLAG_HOP_ZERO), 1..3 = prefix of first path hash
+  uint8_t hop[FWD_ACL_MAX_HOP_LEN];   // first path hash, or public key prefix for ACL_KIND_ADVERT
+  uint8_t hop_len;   // 0 = wildcard (or zero-hop, see ACL_FLAG_HOP_ZERO), 1..3 = prefix length in bytes
   uint8_t kind;      // ACL_KIND_*
   uint8_t src;       // src hash, or payload type for ACL_KIND_TYPE
   uint8_t dst;       // dest hash, channel hash for ACL_KIND_GRP, or ACL_ROUTE_* for ACL_KIND_TYPE
@@ -108,6 +109,7 @@ public:
   static bool parseEntry(const char* hop, const char* src, const char* dst, AclEntry& out);
   static bool parseAnonEntry(const char* hop, const char* src, const char* dst, AclEntry& out);
   static bool parseGroupEntry(const char* hop, const char* chan, AclEntry& out);
+  static bool parseAdvertEntry(const char* prefix, AclEntry& out);   // 1..3 bytes of hex, no wildcard
   static bool parseTypeEntry(const char* payload, const char* route, const char* hop, AclEntry& out);  // hop may be NULL
   // optional "h1".."h3" then ">N" (1..63), in that order, each at most once; adds them to out.limits
   static bool parseLimits(char* const* argv, int argc, AclEntry& out);
@@ -115,7 +117,7 @@ public:
   // true if a type rule (no hop, no '>N') can match direct packets: 'acl add' warns about these
   static bool matchesDirectRoutes(const AclEntry& e);
 
-  // e.g. "c8/08/7d", "c8f2a1/*/7d/h1", "grp c8/#11/>6", "anon c8/08/7d", "type txt/flood/*/h1/>4". 'dest' needs FORMAT_MAX bytes.
+  // e.g. "c8/08/7d", "c8f2a1/*/7d/h1", "grp c8/#11/>6", "anon c8/08/7d", "advert f0c9e7/>3", "type txt/flood/*/h1/>4". 'dest' needs FORMAT_MAX bytes.
   static const size_t FORMAT_MAX = 40;
   static void formatEntry(const AclEntry& e, char* dest);
 };
