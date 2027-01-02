@@ -40,6 +40,16 @@ public:
   // WS_RESET_* for HELLO.
   static uint8_t resetReason() { return _reset_reason; }
 
+  // Frames given up by guard restarts since the last other reset. The replay
+  // ring is emptied by a restart, so nothing else records them.
+  static uint32_t lostBefore() { return _lost_before; }
+  // What lostBefore() should become if the guard restarts now: call from loop().
+  static void setUndelivered(uint32_t frames) { _undelivered = frames; }
+
+  // Milliseconds until the guard restarts the radio over its link, or
+  // UINT32_MAX when that is not coming.
+  static uint32_t msUntilRestart(bool wifi_up, bool ota_busy);
+
   // Starts the guard task.
   bool begin(const WsOta* ota);
 
@@ -55,5 +65,7 @@ private:
 
   const WsOta* _ota = nullptr;
   static uint8_t _reset_reason;
-  static volatile uint32_t _loop_beat, _link_beat, _server_heard;
+  static uint32_t _lost_before;
+  static volatile bool _running;
+  static volatile uint32_t _loop_beat, _link_beat, _server_heard, _wifi_up, _undelivered;
 };

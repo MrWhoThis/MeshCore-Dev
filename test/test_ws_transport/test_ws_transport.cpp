@@ -2,6 +2,8 @@
 #include "helpers/ws/WsPushRing.h"
 #include "helpers/ws/WsProtocol.h"
 #include "helpers/ws/WsHealth.h"
+#include "helpers/ws/WsStatus.h"
+#include <string>
 
 // --- WsPushRing: the replay buffer behind ack/replay/GAP ---
 
@@ -229,4 +231,190 @@ TEST(WsHealth, SurvivesMillisWraparound) {
   for (int i = 0; i < 60; i++, t += 1000) EXPECT_EQ(h.check(t, fresh(t)), WS_HEALTH_OK);
   EXPECT_EQ(h.check(start + 2 * MIN, fresh(start + 2 * MIN, false)), WS_HEALTH_OK);   // was up a moment ago
   EXPECT_EQ(h.check(start + 4 * MIN + 1000, fresh(start + 4 * MIN + 1000, false)), WS_HEALTH_KICK_WIFI);
+}
+
+TEST(WsHealth, CountdownPicksTheSoonerRestart) {
+  WsHealthInputs in = fresh(0);
+  EXPECT_EQ(WsHealth::msUntilRestart(kCfg, 12 * MIN, in, 12 * MIN), 18 * MIN);   // only the server is silent
+  in.wifiUp = false;
+  EXPECT_EQ(WsHealth::msUntilRestart(kCfg, 6 * MIN, in, 0), 4 * MIN);            // WiFi limit comes first
+  EXPECT_EQ(WsHealth::msUntilRestart(kCfg, 29 * MIN, in, 28 * MIN), 1 * MIN);    // server limit comes first
+  EXPECT_EQ(WsHealth::msUntilRestart(kCfg, 40 * MIN, in, 0), 0u);
+  EXPECT_EQ(WsHealth::msUntilRestart(kCfg, 0u - 5, fresh(0), 0), 30 * MIN);      // stamped just after now
+  in.otaBusy = true;
+  EXPECT_EQ(WsHealth::msUntilRestart(kCfg, 40 * MIN, in, 0), UINT32_MAX);
+  WsHealthConfig never = kCfg;
+  never.serverRebootMs = 0;
+  EXPECT_EQ(WsHealth::msUntilRestart(never, 40 * MIN, fresh(0), 0), UINT32_MAX);
+}
+
+// The countdown on the display must reach zero exactly when check() restarts.
+TEST(WsHealth, CountdownAgreesWithTheRestart) {
+  for (bool wifi : {false, true}) {
+    WsHealth h(kCfg);
+    h.begin(0);
+    WsHealthInputs in = fresh(0, wifi);
+    bool restarted = false;
+    for (uint32_t t = 0; t <= 31 * MIN && !restarted; t += 1000) {
+      in.loopBeatMs = in.linkBeatMs = t;
+      restarted = h.check(t, in) == WS_HEALTH_REBOOT;
+      EXPECT_EQ(WsHealth::msUntilRestart(kCfg, t, in, wifi ? t : 0) == 0, restarted) << t;
+    }
+    EXPECT_TRUE(restarted);
+  }
+}
+
+// --- WsStatus: what the display says ---
+
+static WsStatus working() {
+  WsStatus s;
+  s.wifiUp = s.live = s.everLive = true;
+  s.stateSecs = 4 * 3600 + 12 * 60;
+  s.uptimeSecs = 3 * 86400 + 4 * 3600;
+  s.resetReason = WS_RESET_POWER_ON;
+  s.heardAny = s.rateKnown = true;
+  s.heardPerHour = 48;
+  s.heardAgoSecs = 12;
+  return s;
+}
+
+static std::string row(const WsStatusView& v, int i) { return std::string(v.left[i]) + "|" + v.right[i]; }
+
+static void expectFits(const WsStatusView& v) {
+  EXPECT_LE(12 * strlen(v.big) + 6 * strlen(v.time), 128u) << v.big << " " << v.time;
+  for (int i = 0; i < WS_STATUS_ROWS; i++) {
+    size_t l = strlen(v.left[i]), r = strlen(v.right[i]);
+    EXPECT_LE(l + r + (r ? 1 : 0), (size_t)WS_STATUS_COLS) << row(v, i);
+  }
+}
+
+TEST(WsStatus, Live) {
+  WsStatusView v;
+  wsStatusView(working(), &v);
+  EXPECT_STREQ(v.big, "LIVE");
+  EXPECT_STREQ(v.time, "4h12m");
+  EXPECT_EQ(row(v, 0), "Waiting 0|Lost 0");
+  EXPECT_EQ(row(v, 1), "Heard 48/h|12s ago");
+  EXPECT_EQ(row(v, 2), "Up 3d04h|Rst power");
+}
+
+TEST(WsStatus, SaysWhichPartIsDown) {
+  WsStatus s = working();
+  s.live = false;
+  s.stateSecs = 12 * 60;
+  s.waiting = 312;
+  s.restartInSecs = 18 * 60;
+  WsStatusView v;
+  wsStatusView(s, &v);
+  EXPECT_STREQ(v.big, "NO PROXY");
+  EXPECT_EQ(row(v, 0), "Waiting 312|Lost 0");
+  EXPECT_EQ(row(v, 2), "Restarts in 18m|");
+  s.wifiUp = false;
+  wsStatusView(s, &v);
+  EXPECT_STREQ(v.big, "NO WIFI");
+  s.otaBusy = true;
+  wsStatusView(s, &v);
+  EXPECT_EQ(row(v, 2), "Updating, keep power|");
+}
+
+TEST(WsStatus, BootIsNotAFaultAtFirst) {
+  WsStatus s;
+  s.stateSecs = 5;
+  WsStatusView v;
+  wsStatusView(s, &v);
+  EXPECT_STREQ(v.big, "STARTING");
+  EXPECT_EQ(row(v, 1), "Heard nothing yet|");
+  s.stateSecs = 30;
+  wsStatusView(s, &v);
+  EXPECT_STREQ(v.big, "NO WIFI");
+  s.stateSecs = 5;
+  s.everLive = true;   // a drop later on is a fault straight away
+  wsStatusView(s, &v);
+  EXPECT_STREQ(v.big, "NO WIFI");
+}
+
+TEST(WsStatus, Replay) {
+  WsStatus s = working();
+  s.replaying = true;
+  s.replayPct = 74;
+  WsStatusView v;
+  wsStatusView(s, &v);
+  EXPECT_STREQ(v.big, "REPLAY 74%");
+  EXPECT_STREQ(v.time, "");
+  s.replayPct = 100;
+  wsStatusView(s, &v);
+  EXPECT_STREQ(v.big, "REPLAY 99%");
+}
+
+TEST(WsStatus, SetupSaysWhatToType) {
+  WsStatus s;
+  WsStatusView v;
+  s.setupIssue = WS_SETUP_NO_TOKEN;
+  wsStatusView(s, &v);
+  EXPECT_STREQ(v.big, "SETUP");
+  EXPECT_STREQ(v.left[0], "Proxy token not set");
+  EXPECT_STREQ(v.left[2], "set ws.token <token>");
+  for (int i = WS_SETUP_WIFI_OFF; i <= WS_SETUP_NO_TASK; i++) {
+    s.setupIssue = (WsSetupIssue)i;
+    wsStatusView(s, &v);
+    EXPECT_STRNE(v.left[0], "");
+    expectFits(v);
+  }
+}
+
+TEST(WsStatus, EveryLineFitsTheDisplay) {
+  const uint32_t durations[] = { 0, 59, 60, 3599, 3600, 35999, 36000, 86399, 86400, 863999, 864000, 0xFFFFFFFEu };
+  const uint32_t counts[] = { 0, 999, 1000, 8000, 999001, 0xFFFFFFFFu };
+  char buf[16];
+  for (uint32_t d : durations) { wsFormatDuration(buf, sizeof(buf), d); EXPECT_LE(strlen(buf), 5u) << buf; }
+  for (uint32_t c : counts) { wsFormatCount(buf, sizeof(buf), c); EXPECT_LE(strlen(buf), 4u) << buf; }
+  for (int r = 0; r < 256; r++) EXPECT_LE(strlen(wsResetReasonShort(r)), 8u);
+  for (uint32_t d : durations) for (uint32_t c : counts) for (int mode = 0; mode < 16; mode++) {
+    WsStatus s = working();
+    s.live = mode & 1; s.wifiUp = mode & 2; s.replaying = mode & 4; s.rateKnown = mode & 8;
+    s.stateSecs = s.uptimeSecs = s.heardAgoSecs = s.restartInSecs = d;
+    s.lost = s.heardPerHour = c;
+    s.waiting = c < 99000 ? c : 99000;   // the ring holds 8000; 99000 would not fit in PSRAM
+    s.resetReason = WS_RESET_SOFTWARE;
+    WsStatusView v;
+    wsStatusView(s, &v);
+    expectFits(v);
+  }
+}
+
+TEST(WsStatus, CountsRoundUp) {
+  char buf[8];
+  wsFormatCount(buf, sizeof(buf), 1001);
+  EXPECT_STREQ(buf, "2k");   // never understate a loss
+  wsFormatCount(buf, sizeof(buf), 8000);
+  EXPECT_STREQ(buf, "8k");
+}
+
+TEST(WsRateMeter, SteadyTrafficGivesTheHourlyRate) {
+  WsRateMeter m;
+  uint32_t total = 0;
+  for (uint32_t t = 100; t < 100 + 3 * 3600; t++) {
+    if ((t - 100) % 60 == 30) total++;   // one a minute
+    m.update(total, t);
+    EXPECT_EQ(m.known(), t - 100 >= 600);
+    if (m.known()) { EXPECT_GE(m.perHour(), 54u) << t; EXPECT_LE(m.perHour(), 66u) << t; }
+  }
+}
+
+TEST(WsRateMeter, ForgetsOldTrafficAndSurvivesAReset) {
+  WsRateMeter m;
+  m.update(0, 0);
+  EXPECT_FALSE(m.heardAny());
+  m.update(50, 10);
+  EXPECT_TRUE(m.heardAny());
+  m.update(50, 1000);
+  EXPECT_EQ(m.heardAgoSecs(), 990u);
+  EXPECT_GT(m.perHour(), 0u);
+  m.update(50, 10 + 3700);
+  EXPECT_EQ(m.perHour(), 0u);
+  m.update(3, 4000);            // counters were reset, then three packets
+  EXPECT_EQ(m.heardAgoSecs(), 0u);
+  EXPECT_EQ(m.perHour(), 3u * 3600 / (3000 + 400));
+  m.update(3, 4000 + 50000);    // long gap between updates
+  EXPECT_EQ(m.perHour(), 0u);
 }

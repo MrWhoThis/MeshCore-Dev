@@ -86,6 +86,12 @@ void WsOta::loop() {
   }
 }
 
+uint32_t WsOta::msUntilRollback() const {
+  if (!_pending_verify) return UINT32_MAX;
+  unsigned long gone = millis() - _boot_ms;
+  return gone >= WS_OTA_CONFIRM_MS ? 0 : WS_OTA_CONFIRM_MS - gone;
+}
+
 void WsOta::start(const WsOtaOffer& offer) {
   if (_busy) { OTA_LOG("offer %s ignored: update already running", offer.version); return; }
   _offer = offer;

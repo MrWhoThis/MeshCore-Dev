@@ -23,6 +23,7 @@
 #include "WsOta.h"
 #include "WsSettings.h"
 #include "WsGuard.h"
+#include "WsStatus.h"
 
 #ifndef WS_RING_SLOTS
   #define WS_RING_SLOTS 8000      // ~1.5 MB of PSRAM at MAX_FRAME_SIZE
@@ -45,6 +46,14 @@ public:
   WsSettings& settings() { return _settings; }
   bool isLive() const { return _live; }
 
+  // Why the transport is not running; WS_SETUP_OK once begin() succeeded.
+  // main.cpp sets it when begin() is never called (WiFi off or no SSID).
+  WsSetupIssue setupIssue() const { return _setup_issue; }
+  void setSetupIssue(WsSetupIssue issue) { _setup_issue = issue; }
+
+  // Snapshot for the display: everything but the LoRa fields. Main loop only.
+  void getStatus(WsStatus* s) const;
+
   // BaseSerialInterface
   void enable() override { _enabled = true; }
   void disable() override { _enabled = false; }
@@ -64,6 +73,8 @@ private:
   void pump(int budget);
   void flushGap();
   void sendOtaStatuses();
+  void setLive(bool live);
+  bool fail(WsSetupIssue issue) { _setup_issue = issue; return false; }
 
   WsSettings _settings;
   WsLink _link;
@@ -84,6 +95,13 @@ private:
   uint32_t _gap_first = 0, _gap_count = 0;
   unsigned long _last_rx_ms = 0, _last_ping_ms = 0;
   uint32_t _ping_nonce = 0;
+
+  // for the display
+  WsSetupIssue _setup_issue = WS_SETUP_OK;
+  bool _ever_live = false;
+  uint32_t _live_changed = 0;    // uptime in seconds when _live last changed
+  uint32_t _overflowed = 0;      // frames the full ring has dropped since boot
+  uint32_t _replay_from = 0, _replay_to = 0;   // backlog held at WELCOME: [from, to)
 
   // command flow
   struct CmdSlot { uint16_t len; uint8_t data[MAX_FRAME_SIZE]; };

@@ -61,6 +61,10 @@ public:
 
   bool busy() const { return _busy; }
 
+  // Milliseconds until an unconfirmed image is rolled back, UINT32_MAX if this
+  // image is not pending verification. Main loop only.
+  uint32_t msUntilRollback() const;
+
 private:
   static void taskEntry(void* arg);
   void run();

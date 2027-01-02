@@ -51,6 +51,10 @@ public:
   // Call every second or so. Returns what to do now.
   WsHealthAction check(uint32_t now, const WsHealthInputs& in);
 
+  // Milliseconds until a link-related restart if nothing improves, or
+  // UINT32_MAX when none is due. wifiUpMs: when WiFi was last up.
+  static uint32_t msUntilRestart(const WsHealthConfig& cfg, uint32_t now, const WsHealthInputs& in, uint32_t wifiUpMs);
+
   // WS_RESET_GUARD_* (WsProtocol.h) for the last WS_HEALTH_REBOOT.
   uint8_t rebootReason() const { return _reason; }
 

@@ -1,6 +1,8 @@
 #include "WebSocketInterface.h"
 #include <Arduino.h>
+#include <WiFi.h>
 #include <esp_random.h>
+#include <esp_timer.h>
 
 #ifdef WS_DEBUG_LOGGING
   #define WSI_LOG(fmt, ...) Serial.printf("[ws] " fmt "\n", ##__VA_ARGS__)
@@ -23,6 +25,7 @@
 #define IDLE_TIMEOUT_MS      75000UL
 #define INFLIGHT_TIMEOUT_MS  20000UL
 #define PUMP_BUDGET          16
+#define REPLAY_SHOW_MIN      16     // smaller backlogs clear too fast to call a replay
 #define WRITE_BUSY_BYTES     (4 * 1024)   // back-pressure for streamed replies (GET_CONTACTS)
 
 static bool isMessageCode(uint8_t c) {
@@ -39,16 +42,16 @@ bool WebSocketInterface::begin(const uint8_t* pubkey, TimeCallback on_server_tim
   _settings.load();
   if (!_settings.isConfigured() || !_settings.parseUrl()) {
     WSI_LOG("not configured (WS_SERVER_URL / WS_DEVICE_TOKEN) — transport disabled");
-    return false;
+    return fail(_settings.parseUrl() ? WS_SETUP_NO_TOKEN : WS_SETUP_BAD_URL);
   }
   if (!_ring.begin(WS_RING_SLOTS)) {
     WSI_LOG("could not allocate replay ring");
-    return false;
+    return fail(WS_SETUP_NO_MEMORY);
   }
   _ota.begin(&_settings);
   if (!_link.begin(&_settings)) {
     WSI_LOG("could not start link task");
-    return false;
+    return fail(WS_SETUP_NO_TASK);
   }
   if (!_guard.begin(&_ota)) WSI_LOG("could not start guard task");
   WSI_LOG("boot %08x, ring %u slots, server %s", (unsigned)_boot_id, (unsigned)_ring.capacity(), _settings.url);
@@ -107,6 +110,7 @@ void WebSocketInterface::pushSequenced(const uint8_t* frame, size_t len) {
   if (dropped) {
     if (_gap_count == 0) _gap_first = dropped;
     _gap_count++;
+    _overflowed++;
     if (_send_cursor < _ring.oldestSeq()) _send_cursor = _ring.oldestSeq();
   }
   if (_live) { flushGap(); pump(4); }
@@ -146,6 +150,7 @@ size_t WebSocketInterface::checkRecvFrame(uint8_t dest[]) {
 void WebSocketInterface::loop() {
   if (!_ready) return;
   WsGuard::beatLoop();
+  WsGuard::setUndelivered(WsGuard::lostBefore() + _overflowed + _ring.count());
 
   uint8_t item[WS_MAX_ENVELOPE + 1];
   for (int i = 0; i < 16; i++) {
@@ -185,13 +190,13 @@ void WebSocketInterface::handleInbound(const uint8_t* item, size_t len) {
     case LINK_EV_CONNECTED:
       _gen = len > 1 ? item[1] : 0;
       _link_up = true;
-      _live = false;
+      setLive(false);
       _last_rx_ms = millis();
       sendHello();
       break;
     case LINK_EV_DISCONNECTED:
       _link_up = false;
-      _live = false;
+      setLive(false);
       _server_inflight = false;
       _cmd_count = 0;
       break;
@@ -217,7 +222,9 @@ void WebSocketInterface::handleEnvelope(const uint8_t* env, size_t len) {
       if (boot == _boot_id) _ring.ackUpTo(acked);
       else acked = 0;
       _send_cursor = acked + 1 > _ring.oldestSeq() ? acked + 1 : _ring.oldestSeq();
-      _live = true;
+      setLive(true);
+      _replay_from = _ring.oldestSeq();
+      _replay_to = _ring.nextSeq();
       _last_ping_ms = millis();
       WSI_LOG("WELCOME acked %u, replaying %u", (unsigned)acked, (unsigned)(_ring.nextSeq() - _send_cursor));
       if (_on_time && server_time) _on_time(server_time);
@@ -323,5 +330,45 @@ void WebSocketInterface::sendOtaStatuses() {
     env[p++] = s.progress;
     p += ws_put_str(env + p, s.detail);
     sendEnvelope(env, p);
+  }
+}
+
+// --- display ---
+
+static uint32_t uptimeSecs() { return (uint32_t)(esp_timer_get_time() / 1000000LL); }
+
+void WebSocketInterface::setLive(bool live) {
+  if (live == _live) return;
+  _live = live;
+  _live_changed = uptimeSecs();
+  if (live) _ever_live = true;
+}
+
+void WebSocketInterface::getStatus(WsStatus* s) const {
+  s->setupIssue = _setup_issue;
+  s->resetReason = WsGuard::resetReason();
+  s->uptimeSecs = uptimeSecs();
+  if (!_ready) return;
+
+  s->wifiUp = WiFi.status() == WL_CONNECTED;
+  s->live = _live;
+  s->everLive = _ever_live;
+  s->otaBusy = _ota.busy();
+  s->stateSecs = s->uptimeSecs - _live_changed;
+  s->waiting = _ring.count();
+  s->lost = WsGuard::lostBefore() + _overflowed;
+
+  uint32_t total = _replay_to - _replay_from;
+  uint32_t oldest = _ring.oldestSeq();
+  if (_live && total >= REPLAY_SHOW_MIN && oldest < _replay_to) {
+    s->replaying = true;
+    s->replayPct = (uint8_t)((uint64_t)(oldest - _replay_from) * 100 / total);
+  }
+
+  if (!_live) {
+    uint32_t ms = WsGuard::msUntilRestart(s->wifiUp, s->otaBusy);
+    uint32_t rollback = _ota.msUntilRollback();   // also ends in a restart
+    if (rollback < ms) ms = rollback;
+    if (ms != UINT32_MAX) s->restartInSecs = ms / 1000;
   }
 }

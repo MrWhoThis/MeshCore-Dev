@@ -305,6 +305,7 @@ void setup() {
         interface_manager.addInterface(InterfaceType::WiFi, &ws_interface);
       }
     } else {
+      ws_interface.setSetupIssue(ssid[0] ? WS_SETUP_WIFI_OFF : WS_SETUP_NO_SSID);
       Serial.println("[ws] no WiFi SSID configured — transport disabled");
     }
   }
@@ -368,6 +369,9 @@ void setup() {
 #endif
 
 #ifdef DISPLAY_CLASS
+#ifdef ENABLE_WS_TRANSPORT
+  ui_task.setWebSocket(&ws_interface);
+#endif
   ui_task.begin(disp, &sensors, the_mesh.getNodePrefs(), &interface_manager, &the_mesh, the_mesh.getBLEPin(), FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
   the_mesh.setListener(&ui_task);
 #ifdef EINK_REFRESH_LOOP

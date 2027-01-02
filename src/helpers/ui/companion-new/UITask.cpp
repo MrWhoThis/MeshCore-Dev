@@ -860,6 +860,10 @@ public:
   }
 };
 
+#ifdef ENABLE_WS_TRANSPORT
+  #include "WsStatusScreen.h"
+#endif
+
 void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* node_prefs, MultiSerialInterface* serial,
                    BaseChatMesh* mesh, uint32_t ble_pin, const char* ver, const char* build_date)
 {
@@ -880,7 +884,6 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 #endif
 
   _node_prefs = node_prefs;
-  _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;
   _backlight_off = millis() + _node_prefs->ui_backlight_delay * 1000;
 
   if (_display != NULL) {
@@ -901,9 +904,22 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   _alert_expiry = 0;
 
   splash = new SplashScreen(this, ver, build_date);
+#ifdef ENABLE_WS_TRANSPORT
+  home = new WsStatusScreen(_ws, node_prefs);   // created before autoOffMillis() needs it
+#else
   home = new HomeScreen(this, &rtc_clock, sensors, node_prefs);
+#endif
   msg_preview = new MsgPreviewScreen(this, &rtc_clock);
   setCurrScreen(splash);
+  _auto_off = millis() + autoOffMillis();
+}
+
+unsigned long UITask::autoOffMillis() const {
+  unsigned long ms = _node_prefs->ui_auto_off_delay * 1000;
+#ifdef ENABLE_WS_TRANSPORT
+  if (((WsStatusScreen *) home)->needsSetup() && ms < 60000) ms = 60000;   // time to read the setup hint
+#endif
+  return ms;
 }
 
 void UITask::showAlert(const char* text, int duration_millis) {
@@ -941,6 +957,9 @@ switch(t){
 }
 
 void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t txt_type, uint32_t sender_timestamp, const char* text) {
+#ifdef ENABLE_WS_TRANSPORT
+  return;   // messages belong to the proxy; the display only shows the link
+#endif
   // we only want to show text messages on display, not cli data
   if (!(txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_SIGNED_PLAIN)) return;
 
@@ -953,7 +972,7 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
       _display->turnOn(_node_prefs->ui_max_partial);
     }
     if (_display->isOn()) {
-      _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;  // extend the auto-off timer
+      _auto_off = millis() + autoOffMillis();  // extend the auto-off timer
       _next_refresh = 100;  // trigger refresh
       if (_node_prefs->ui_backlight_on_msgs) {
         _backlight_off = millis() + _node_prefs->ui_backlight_delay * 1000;
@@ -967,6 +986,9 @@ void UITask::onMessageRecv(mesh::Packet *pkt, const ContactInfo &from, uint8_t t
 }
 
 void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_details, const char* text) {
+#ifdef ENABLE_WS_TRANSPORT
+  return;   // messages belong to the proxy; the display only shows the link
+#endif
   uint8_t path_count = pkt->isRouteFlood() ? pkt->getPathHashCount() : 0xFF;
   ((MsgPreviewScreen *) msg_preview)->addPreview(path_count, channel_details.name, text);
   setCurrScreen(msg_preview);
@@ -976,7 +998,7 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
       _display->turnOn(_node_prefs->ui_max_partial);
     }
     if (_display->isOn()) {
-    _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;  // extend the auto-off timer
+    _auto_off = millis() + autoOffMillis();  // extend the auto-off timer
     _next_refresh = 100;  // trigger refresh
     }
   }
@@ -988,21 +1010,25 @@ void UITask::onChannelMessageRecv(mesh::Packet *pkt, ChannelDetails& channel_det
 
 void UITask::onQueueSizeChanged(int msgcount) {
   _msgcount = msgcount;
+#ifndef ENABLE_WS_TRANSPORT   // no message screen to leave
   if (msgcount == 0) {
     gotoHomeScreen();
   }
+#endif
 }
 
 void UITask::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) {
+#ifndef ENABLE_WS_TRANSPORT
   if (!hasConnection()) {
     notify(UIEventType::newContactMessage);
   }
 
   ((HomeScreen *) home)->addToRecents(contact);
+#endif
 }
 
 void UITask::onControlDataRecv(const mesh::Packet* packet) {
-#if UI_DISCOVER_SCREEN
+#if UI_DISCOVER_SCREEN && !defined(ENABLE_WS_TRANSPORT)
   if (packet->payload_len >= 14 && (packet->payload[0] & 0xF0) == CTL_TYPE_NODE_DISCOVER_RESP) {
     ((HomeScreen *) home)->handleDiscoverResponse(packet);
   }
@@ -1168,7 +1194,7 @@ void UITask::loop() {
         _display->turnOn(_node_prefs->ui_max_partial);
         _next_refresh = 0;
       }
-      _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;   // extend auto-off timer
+      _auto_off = millis() + autoOffMillis();   // extend auto-off timer
       _backlight_off = millis() + _node_prefs->ui_backlight_delay * 1000; // extend auto_off for backlight
     }
     next_backlight_btn_check = millis() + 100;
@@ -1205,7 +1231,7 @@ void UITask::loop() {
 
   if (c != 0 && curr) {
     curr->handleInput(c);
-    _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;   // extend auto-off timer
+    _auto_off = millis() + autoOffMillis();   // extend auto-off timer
     _next_refresh = 100;  // trigger refresh
   }
 
@@ -1217,6 +1243,9 @@ void UITask::loop() {
 #endif
 
   if (curr) curr->poll();
+#ifdef ENABLE_WS_TRANSPORT
+  ((WsStatusScreen *) home)->sampleRadio();
+#endif
 
   if (_display != NULL && _display->isOn()) {
     if (millis() >= _next_refresh && curr) {
@@ -1244,7 +1273,7 @@ void UITask::loop() {
       // because OLED panels burn in quickly; only enable for LCD targets or
       // where the display is replaceable.
       if (board.isExternalPowered()) {
-        _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;
+        _auto_off = millis() + autoOffMillis();
       }
 #endif
       if (millis() > _auto_off) {
@@ -1292,7 +1321,7 @@ char UITask::checkDisplayOn(char c) {
       _display->turnOn(_node_prefs->ui_max_partial);   // turn display on and consume event
       c = 0;
     }
-    _auto_off = millis() + _node_prefs->ui_auto_off_delay * 1000;   // extend auto-off timer
+    _auto_off = millis() + autoOffMillis();   // extend auto-off timer
     if (_node_prefs->ui_backlight_on_keys) {
       _backlight_off = millis() + _node_prefs->ui_backlight_delay * 1000;
     }
@@ -1306,6 +1335,9 @@ char UITask::handleLongPress(char c) {
     the_mesh->enterCLIRescue();
     c = 0;   // consume event
   }
+#ifdef ENABLE_WS_TRANSPORT
+  c = checkDisplayOn(c);   // on a dark display, only wake it
+#endif
   return c;
 }
 

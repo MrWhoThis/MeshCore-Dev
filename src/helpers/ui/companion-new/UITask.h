@@ -47,6 +47,10 @@ struct DiscoveredNode {
 };
 #endif
 
+#ifdef ENABLE_WS_TRANSPORT
+class WebSocketInterface;
+#endif
+
 class UITask : public AbstractUITask {
   DisplayDriver* _display;
   SensorManager* _sensors;
@@ -98,6 +102,10 @@ class UITask : public AbstractUITask {
 #endif
 
   void setCurrScreen(UIScreen* c);
+  unsigned long autoOffMillis() const;
+#ifdef ENABLE_WS_TRANSPORT
+  const WebSocketInterface* _ws = NULL;
+#endif
 
 public:
 
@@ -108,6 +116,10 @@ public:
   }
   void begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* node_prefs, MultiSerialInterface* serial,
              BaseChatMesh* mesh, uint32_t ble_pin, const char* ver, const char* build_date);
+
+#ifdef ENABLE_WS_TRANSPORT
+  void setWebSocket(const WebSocketInterface* ws) { _ws = ws; }   // before begin()
+#endif
 
   void gotoHomeScreen() { setCurrScreen(home); }
   void showAlert(const char* text, int duration_millis);

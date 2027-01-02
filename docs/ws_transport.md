@@ -36,6 +36,7 @@ firmware side.
 | `src/helpers/ws/WsLink.*` | FreeRTOS task (core 0) owning the WebSocket (links2004/WebSockets over `WiFiClientSecure` with the core's full CA bundle); talks to the mesh loop through ring buffers tagged with a connection generation |
 | `src/helpers/ws/WsPushRing.*` | PSRAM replay ring |
 | `src/helpers/ws/WsOta.*` | OTA task: HTTPS download with Range resume, SHA-256 + ed25519 check, boot-partition switch, confirm/rollback |
+| `src/helpers/ws/WsStatus.*` | wording of the OLED status screen |
 | `src/helpers/ws/WsSettings.*` | server URL, token, Cloudflare Access headers (NVS, build-flag defaults) |
 | `bin/ws-sign-firmware.mjs` | key generation and image signing |
 | `test/test_ws_transport/` | native unit tests (`pio test -e native -f test_ws_transport`) |
@@ -115,6 +116,25 @@ why the server limit is long: a proxy redeploy costs nothing.
 Before restarting, the guard records why in RTC memory. Every HELLO carries a
 trailing `reset_reason` byte (power on, panic, task watchdog, brownout, ...,
 or the guard's own reason), and the proxy logs it on `radio rebooted`.
+
+### Status display
+
+With an OLED fitted, a WebSocket build shows one screen in place of the usual
+companion pages (`src/helpers/ui/companion-new/WsStatusScreen.h`, wording in
+`WsStatus.*`, unit-tested natively). It turns off after `ui.auto_off_delay`
+(15 s); any press lights it again.
+
+| Line | Meaning |
+|---|---|
+| `LIVE` / `REPLAY n%` / `STARTING` / `NO PROXY` / `NO WIFI` | state of the link, and for how long |
+| `Waiting` / `Lost` | frames the server has not acked / frames dropped because the ring was full or the guard restarted the radio |
+| `Heard` | LoRa packets per hour, and the age of the last one |
+| `Restarts in` or `Up` / `Rst` | time until the guard (or an OTA rollback) restarts the radio, otherwise uptime and the last reset reason |
+
+`Lost` carries over guard restarts and starts again at 0 after any other reset.
+It cannot include frames lost to a power cut or a crash. If a setting is
+missing, the screen says `SETUP` and the command to type. Received messages are
+not shown.
 
 ### Bench-test before the radio goes remote
 

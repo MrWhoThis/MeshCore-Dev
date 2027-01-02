@@ -19,11 +19,18 @@
 // Survives esp_restart() (not power loss); cleared once read.
 RTC_NOINIT_ATTR static uint32_t rtc_guard_magic;
 RTC_NOINIT_ATTR static uint32_t rtc_guard_reason;
+RTC_NOINIT_ATTR static uint32_t rtc_guard_lost;
+
+static const WsHealthConfig guard_cfg = { WS_GUARD_KICK_MS, WS_GUARD_WIFI_REBOOT_MS, WS_GUARD_SERVER_REBOOT_MS, WS_GUARD_STALL_MS };
 
 uint8_t WsGuard::_reset_reason = WS_RESET_UNKNOWN;
 volatile uint32_t WsGuard::_loop_beat = 0;
 volatile uint32_t WsGuard::_link_beat = 0;
 volatile uint32_t WsGuard::_server_heard = 0;
+volatile uint32_t WsGuard::_wifi_up = 0;
+volatile uint32_t WsGuard::_undelivered = 0;
+volatile bool WsGuard::_running = false;
+uint32_t WsGuard::_lost_before = 0;
 
 static const char* reasonName(uint8_t r) {
   switch (r) {
@@ -61,9 +68,11 @@ void WsGuard::captureResetReason() {
   }
   if (r == ESP_RST_SW && rtc_guard_magic == GUARD_MAGIC && rtc_guard_reason >= 0x10 && rtc_guard_reason <= 0xFF) {
     out = (uint8_t)rtc_guard_reason;
+    _lost_before = rtc_guard_lost;
   }
   rtc_guard_magic = 0;
   rtc_guard_reason = 0;
+  rtc_guard_lost = 0;
   _reset_reason = out;
   GUARD_LOG("last reset: %s (%u)", reasonName(out), (unsigned)out);
 }
@@ -71,9 +80,20 @@ void WsGuard::captureResetReason() {
 bool WsGuard::begin(const WsOta* ota) {
   _ota = ota;
   uint32_t now = millis();
-  _loop_beat = _link_beat = _server_heard = now;
+  _loop_beat = _link_beat = _server_heard = _wifi_up = now;
   // core 0 with the link task, one priority above it so a spinning link task can't starve us
-  return xTaskCreatePinnedToCore(taskEntry, "ws_guard", 4096, this, 3, nullptr, 0) == pdPASS;
+  _running = xTaskCreatePinnedToCore(taskEntry, "ws_guard", 4096, this, 3, nullptr, 0) == pdPASS;
+  return _running;
+}
+
+uint32_t WsGuard::msUntilRestart(bool wifi_up, bool ota_busy) {
+  if (!_running) return UINT32_MAX;
+  WsHealthInputs in = {};
+  in.wifiUp = wifi_up;
+  in.otaBusy = ota_busy;
+  in.serverHeardMs = _server_heard;
+  uint32_t wifi_up_ms = _wifi_up;
+  return WsHealth::msUntilRestart(guard_cfg, millis(), in, wifi_up_ms);
 }
 
 void WsGuard::beatLoop()    { _loop_beat = millis(); }
@@ -85,7 +105,7 @@ void WsGuard::taskEntry(void* arg) {
 }
 
 void WsGuard::run() {
-  const WsHealthConfig cfg = { WS_GUARD_KICK_MS, WS_GUARD_WIFI_REBOOT_MS, WS_GUARD_SERVER_REBOOT_MS, WS_GUARD_STALL_MS };
+  const WsHealthConfig& cfg = guard_cfg;
   WsHealth health(cfg);
   health.begin(millis());
   bool wdt = esp_task_wdt_add(nullptr) == ESP_OK;
@@ -99,6 +119,7 @@ void WsGuard::run() {
 
     WsHealthInputs in;
     in.wifiUp = WiFi.status() == WL_CONNECTED;
+    if (in.wifiUp) _wifi_up = millis();
     in.otaBusy = _ota && _ota->busy();
     in.serverHeardMs = _server_heard;
     in.loopBeatMs = _loop_beat;
@@ -122,6 +143,7 @@ void WsGuard::restart(uint8_t reason) {
   GUARD_LOG("restarting: %s", reasonName(reason));
   rtc_guard_magic = GUARD_MAGIC;
   rtc_guard_reason = reason;
+  rtc_guard_lost = _undelivered;
 #ifdef WS_DEBUG_LOGGING
   Serial.flush();
 #endif
