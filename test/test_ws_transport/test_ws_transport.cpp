@@ -322,6 +322,22 @@ TEST(WsStatus, Live) {
   EXPECT_EQ(row(v, 2), "Up 3d04h|Rst power");
 }
 
+TEST(WsStatus, ShiftVisitsEveryOffset) {
+  bool seen[WS_SHIFT_X + 1][WS_SHIFT_Y + 1] = {};
+  int visited = 0;
+  for (uint32_t minute = 0; minute < (WS_SHIFT_X + 1) * (WS_SHIFT_Y + 1); minute++) {
+    int dx, dy, dx2, dy2;
+    wsStatusShift(minute * 60, &dx, &dy);
+    wsStatusShift(minute * 60 + 59, &dx2, &dy2);
+    EXPECT_EQ(dx, dx2);
+    EXPECT_EQ(dy, dy2);
+    ASSERT_TRUE(dx >= 0 && dx <= WS_SHIFT_X && dy >= 0 && dy <= WS_SHIFT_Y);
+    if (!seen[dx][dy]) visited++;
+    seen[dx][dy] = true;
+  }
+  EXPECT_EQ(visited, (WS_SHIFT_X + 1) * (WS_SHIFT_Y + 1));
+}
+
 TEST(WsStatus, SaysWhichPartIsDown) {
   WsStatus s = working();
   s.live = false;

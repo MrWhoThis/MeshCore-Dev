@@ -138,7 +138,10 @@ or the guard's own reason), and the proxy logs it on `radio rebooted`.
 With an OLED fitted, a WebSocket build shows one screen in place of the usual
 companion pages (`src/helpers/ui/companion-new/WsStatusScreen.h`, wording in
 `WsStatus.*`, unit-tested natively). It turns off after `ui.auto_off_delay`
-(15 s); any press lights it again.
+(10 minutes); any press lights it again. To slow OLED burn-in it dims after one
+minute without a press and moves the picture by a few pixels every minute.
+A saved delay of 15 s, the old default, is changed to 10 minutes at boot, so
+use another value, such as 16, for a short delay.
 
 | Line | Meaning |
 |---|---|

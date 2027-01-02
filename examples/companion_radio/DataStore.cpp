@@ -202,6 +202,11 @@ void DataStore::loadPrefs(NodePrefs& prefs) {
       //_fs->remove("/new_prefs"); // remove old
     }
   }
+#if defined(ENABLE_WS_TRANSPORT) && defined(DISPLAY_CLASS)
+  // every settings save stores the delay, so radios upgraded from a build with
+  // the old 15 s default would otherwise keep it
+  if (prefs.ui_auto_off_delay == 15) prefs.ui_auto_off_delay = AUTO_OFF_MILLIS / 1000;
+#endif
 }
 
 void DataStore::loadPrefsInt(const char *filename, NodePrefs& _prefs) {

@@ -39,7 +39,15 @@ void SSD1306Display::turnOn() {
     _isOn = true;  // set before begin() to prevent double claim
     if (_peripher_power) begin();  // re-init display after power was cut
   }
+  setDimmed(false);
   display.ssd1306_command(SSD1306_DISPLAYON);
+}
+
+void SSD1306Display::setDimmed(bool dimmed) {
+  if (dimmed == _dimmed) return;
+  _dimmed = dimmed;
+  display.ssd1306_command(SSD1306_SETCONTRAST);
+  display.ssd1306_command(dimmed ? 0 : 0xCF);   // 0xCF is what begin() sets
 }
 
 void SSD1306Display::turnOff() {

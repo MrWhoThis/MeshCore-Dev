@@ -109,6 +109,12 @@ void wsStatusView(const WsStatus& s, WsStatusView* v) {
   }
 }
 
+void wsStatusShift(uint32_t secs, int* dx, int* dy) {
+  uint32_t step = secs / 60;
+  *dy = step % (WS_SHIFT_Y + 1);
+  *dx = step / (WS_SHIFT_Y + 1) % (WS_SHIFT_X + 1);
+}
+
 void WsRateMeter::update(uint32_t total, uint32_t now) {
   if (!_started) {
     _started = true;

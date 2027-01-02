@@ -10,6 +10,9 @@
 #ifndef AUTO_OFF_MILLIS
   #define AUTO_OFF_MILLIS     15000   // 15 seconds
 #endif
+#ifndef UI_DIM_MILLIS
+  #define UI_DIM_MILLIS       60000   // WebSocket builds: dim after 1 minute without a press
+#endif
 #define BOOT_SCREEN_MILLIS   3000   // 3 seconds
 
 #ifdef PIN_STATUS_LED
@@ -1248,6 +1251,10 @@ void UITask::loop() {
 #endif
 
   if (_display != NULL && _display->isOn()) {
+#ifdef ENABLE_WS_TRANSPORT
+    unsigned long last_press = _auto_off - autoOffMillis();   // or when the UI started
+    _display->setDimmed(millis() - last_press >= UI_DIM_MILLIS);
+#endif
     if (millis() >= _next_refresh && curr) {
       _display->startFrame();
       int delay_millis = curr->render(*_display);

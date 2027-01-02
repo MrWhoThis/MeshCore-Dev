@@ -56,6 +56,12 @@ uint32_t wsLostAfterRestart(uint32_t lost, uint32_t held, uint32_t restored);
 
 void wsStatusView(const WsStatus& s, WsStatusView* v);
 
+// Moves the whole screen by a few pixels every minute, so that an OLED does not
+// wear in one place. Steps through every offset of 0..WS_SHIFT_X by 0..WS_SHIFT_Y.
+#define WS_SHIFT_X 2
+#define WS_SHIFT_Y 5
+void wsStatusShift(uint32_t secs, int* dx, int* dy);
+
 // "45s", "12m", "4h12m", "12h", "3d04h", "123d": five characters at most.
 void wsFormatDuration(char* dest, size_t cap, uint32_t secs);
 // 0..999 as is, then thousands rounded up ("8k"): four characters at most.
