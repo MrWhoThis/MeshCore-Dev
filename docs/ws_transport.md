@@ -102,15 +102,31 @@ A small task on core 0 (`src/helpers/ws/WsGuard.*`, decisions in
 
 | Condition | Action | Define (default) |
 |---|---|---|
-| WiFi down | `WiFi.reconnect()`, again every interval | `WS_GUARD_KICK_MS` (2 min) |
+| WiFi down | `WiFi.reconnect()`, again every interval; every third time stop and start the WiFi stack instead | `WS_GUARD_KICK_MS` (2 min) |
+| Nothing from the server, WiFi up | stop and start the WiFi stack, again every interval | `WS_GUARD_SERVER_WIFI_MS` (12 min, 0 = off) |
 | WiFi down | restart | `WS_GUARD_WIFI_REBOOT_MS` (10 min) |
 | Nothing from the server (WiFi up or not) | restart | `WS_GUARD_SERVER_REBOOT_MS` (30 min, 0 = off) |
 | Main loop or link task stopped | restart | `WS_GUARD_STALL_MS` (2 min) |
 
 Nothing link-related restarts during an OTA download. The guard task is on the
 ESP-IDF task watchdog, so a wedged core 0 panics and restarts instead.
-A restart loses whatever is still waiting in the replay ring (PSRAM), which is
-why the server limit is long: a proxy redeploy costs nothing.
+
+**What a guard restart keeps.** The replay ring is in PSRAM, which a restart
+clears, so the main loop first saves it to SPIFFS (`/ws_ring`, CRC-checked,
+`WsRingStore.*`) with the boot id and seq numbers. The next boot deletes the
+file and resumes the same session: the server still knows what it acked, so
+nothing is repeated or lost, apart from packets heard during the restart
+itself. If flash is short, the oldest frames are left out and the server counts
+them as a seq jump. Still lost: anything waiting when the power goes, the radio
+panics, the main loop itself is stuck, or someone restarts it by hand.
+
+**Backing off.** The wait before a WiFi or server restart doubles after each
+restart that did not bring the server back, up to `WS_GUARD_MAX_REBOOT_MS`
+(4 h), so a long outage costs few restarts and little flash wear. Hearing from
+the server resets it.
+
+Because the boot id survives a guard restart, the proxy does not log `radio
+rebooted` for one; its `radio.js status` still shows the new `resetReason`.
 
 Before restarting, the guard records why in RTC memory. Every HELLO carries a
 trailing `reset_reason` byte (power on, panic, task watchdog, brownout, ...,

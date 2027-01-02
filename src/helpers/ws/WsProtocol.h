@@ -55,6 +55,16 @@
 #define WS_RESET_GUARD_LOOP_STALL  0x12
 #define WS_RESET_GUARD_LINK_STALL  0x13
 
+// Companion protocol: is `reply` the last frame of the answer to `cmd`? Only
+// GET_CONTACTS streams (CONTACTS_START, CONTACT..., END_OF_CONTACTS). For
+// GET_CONTACT_BY_KEY a single CONTACT is the whole answer.
+#define CP_CMD_GET_CONTACTS        4
+#define CP_RESP_CONTACTS_START     2
+#define CP_RESP_CONTACT            3
+static inline bool ws_is_final_reply(uint8_t cmd, uint8_t reply) {
+  return cmd != CP_CMD_GET_CONTACTS || (reply != CP_RESP_CONTACTS_START && reply != CP_RESP_CONTACT);
+}
+
 // largest envelope either side sends (OTA_OFFER: 1 + 256 + 4 + 32 + 64 + 256)
 #define WS_MAX_ENVELOPE  640
 

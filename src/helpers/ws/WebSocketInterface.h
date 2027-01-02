@@ -14,7 +14,9 @@
 //  * always reports isConnected() so MyMesh keeps producing RX logs and
 //    messages during an outage; they wait in the ring;
 //  * runs WsGuard, which reconnects WiFi and restarts the radio when the link
-//    stays down or a task stops (see WsGuard.h).
+//    stays down or a task stops (see WsGuard.h);
+//  * saves the ring to flash before such a restart and resumes from it, with the
+//    same boot id and seqs, so the server sees no loss and no repeats.
 
 #include <helpers/BaseSerialInterface.h>
 #include "WsProtocol.h"
@@ -23,6 +25,7 @@
 #include "WsOta.h"
 #include "WsSettings.h"
 #include "WsGuard.h"
+#include "WsRingStore.h"
 
 #ifndef WS_RING_SLOTS
   #define WS_RING_SLOTS 8000      // ~1.5 MB of PSRAM at MAX_FRAME_SIZE
@@ -64,6 +67,8 @@ private:
   void pump(int budget);
   void flushGap();
   void sendOtaStatuses();
+  void saveRing();
+  bool restoreRing();
 
   WsSettings _settings;
   WsLink _link;
@@ -91,6 +96,7 @@ private:
   CmdSlot _cmds[CMD_FIFO];
   int _cmd_head = 0, _cmd_count = 0;
   bool _server_inflight = false;
+  uint8_t _inflight_cmd = 0;     // its command code
   unsigned long _inflight_since = 0;
   bool _sync_wanted = false;     // MyMesh has queued messages to move into the ring
   bool _sync_injected = false;   // our local SYNC is being answered

@@ -25,6 +25,9 @@ public:
   bool begin(uint32_t capacity);
   uint32_t capacity() const { return _cap; }
 
+  // Empties the ring; the next push gets `next_seq` (>= 1).
+  void reset(uint32_t next_seq) { _oldest = _next = next_seq; }
+
   // Appends a frame and returns its seq. If an old entry had to be dropped,
   // *dropped is set to its seq (else 0).
   uint32_t push(const uint8_t* frame, size_t len, uint32_t* dropped);
