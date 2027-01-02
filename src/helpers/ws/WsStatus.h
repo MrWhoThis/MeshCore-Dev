@@ -50,6 +50,10 @@ struct WsStatusView {
   char right[WS_STATUS_ROWS][WS_STATUS_COLS + 1];
 };
 
+// Frames lost after a guard restart: those lost before it, plus those the ring
+// held that were not restored (not saved, cut off, or a damaged snapshot).
+uint32_t wsLostAfterRestart(uint32_t lost, uint32_t held, uint32_t restored);
+
 void wsStatusView(const WsStatus& s, WsStatusView* v);
 
 // "45s", "12m", "4h12m", "12h", "3d04h", "123d": five characters at most.

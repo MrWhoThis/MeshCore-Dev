@@ -5,6 +5,10 @@
 
 #define STARTING_SECS 30   // after boot, not being connected yet is not a fault
 
+uint32_t wsLostAfterRestart(uint32_t lost, uint32_t held, uint32_t restored) {
+  return lost + (held > restored ? held - restored : 0);
+}
+
 void wsFormatDuration(char* dest, size_t cap, uint32_t secs) {
   uint32_t mins = secs / 60, hours = secs / 3600, days = secs / 86400;
   if (secs < 60)       snprintf(dest, cap, "%us", (unsigned)secs);

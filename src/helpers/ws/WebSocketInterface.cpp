@@ -3,6 +3,7 @@
 #include <WiFi.h>
 #include <esp_random.h>
 #include <esp_timer.h>
+#include <SPIFFS.h>
 
 #ifdef WS_DEBUG_LOGGING
   #define WSI_LOG(fmt, ...) Serial.printf("[ws] " fmt "\n", ##__VA_ARGS__)
@@ -12,8 +13,6 @@
 
 // companion protocol codes this class needs to recognise
 #define CP_CMD_SYNC_NEXT_MESSAGE   10
-#define CP_RESP_CONTACTS_START     2
-#define CP_RESP_CONTACT            3
 #define CP_RESP_CONTACT_MSG_RECV   7
 #define CP_RESP_CHANNEL_MSG_RECV   8
 #define CP_RESP_CONTACT_MSG_RECV3  16
@@ -28,6 +27,41 @@
 #define REPLAY_SHOW_MIN      16     // smaller backlogs clear too fast to call a replay
 #define WRITE_BUSY_BYTES     (4 * 1024)   // back-pressure for streamed replies (GET_CONTACTS)
 
+// Replay ring saved across a guard restart (SPIFFS is mounted by main.cpp
+// before begin()).
+#define RING_FILE            "/ws_ring"
+#define RING_FILE_MARGIN     (256 * 1024)   // flash left free for contacts, prefs and SPIFFS itself
+
+// Collects small writes into flash-page-sized ones.
+class FileSink : public WsByteSink {
+  File& _f;
+  uint8_t _buf[256];
+  size_t _n = 0;
+public:
+  explicit FileSink(File& f) : _f(f) {}
+  bool flush() {
+    bool ok = _f.write(_buf, _n) == _n;
+    _n = 0;
+    return ok;
+  }
+  bool write(const uint8_t* data, size_t len) override {
+    while (len) {
+      size_t c = sizeof(_buf) - _n < len ? sizeof(_buf) - _n : len;
+      memcpy(_buf + _n, data, c);
+      _n += c; data += c; len -= c;
+      if (_n == sizeof(_buf) && !flush()) return false;
+    }
+    return true;
+  }
+};
+
+class FileSource : public WsByteSource {
+  File& _f;
+public:
+  explicit FileSource(File& f) : _f(f) {}
+  bool read(uint8_t* dest, size_t len) override { return _f.read(dest, len) == len; }
+};
+
 static bool isMessageCode(uint8_t c) {
   return c == CP_RESP_CONTACT_MSG_RECV || c == CP_RESP_CHANNEL_MSG_RECV ||
          c == CP_RESP_CONTACT_MSG_RECV3 || c == CP_RESP_CHANNEL_MSG_RECV3;
@@ -37,7 +71,6 @@ bool WebSocketInterface::begin(const uint8_t* pubkey, TimeCallback on_server_tim
   memcpy(_pubkey, pubkey, 32);
   _on_time = on_server_time;
   WsGuard::captureResetReason();
-  do { _boot_id = esp_random(); } while (_boot_id == 0);
 
   _settings.load();
   if (!_settings.isConfigured() || !_settings.parseUrl()) {
@@ -48,6 +81,10 @@ bool WebSocketInterface::begin(const uint8_t* pubkey, TimeCallback on_server_tim
     WSI_LOG("could not allocate replay ring");
     return fail(WS_SETUP_NO_MEMORY);
   }
+  if (!restoreRing()) {
+    do { _boot_id = esp_random(); } while (_boot_id == 0);
+  }
+  WsGuard::settleLost(_ring.count());
   _ota.begin(&_settings);
   if (!_link.begin(&_settings)) {
     WSI_LOG("could not start link task");
@@ -91,7 +128,7 @@ size_t WebSocketInterface::writeFrame(const uint8_t src[], size_t len) {
   }
 
   // reply to a server command
-  if (_server_inflight && code != CP_RESP_CONTACTS_START && code != CP_RESP_CONTACT) {
+  if (_server_inflight && ws_is_final_reply(_inflight_cmd, code)) {
     _server_inflight = false;
   }
   if (_live) {
@@ -139,6 +176,7 @@ size_t WebSocketInterface::checkRecvFrame(uint8_t dest[]) {
     _cmd_head = (_cmd_head + 1) % CMD_FIFO;
     _cmd_count--;
     _server_inflight = true;
+    _inflight_cmd = c.data[0];
     _inflight_since = millis();
     return n;
   }
@@ -150,7 +188,11 @@ size_t WebSocketInterface::checkRecvFrame(uint8_t dest[]) {
 void WebSocketInterface::loop() {
   if (!_ready) return;
   WsGuard::beatLoop();
-  WsGuard::setUndelivered(WsGuard::lostBefore() + _overflowed + _ring.count());
+  WsGuard::setUndelivered(WsGuard::lostBefore() + _overflowed, _ring.count());
+  if (WsGuard::restartRequested()) {
+    saveRing();
+    WsGuard::restartNow();   // does not return, so no push can follow the snapshot
+  }
 
   uint8_t item[WS_MAX_ENVELOPE + 1];
   for (int i = 0; i < 16; i++) {
@@ -318,6 +360,61 @@ void WebSocketInterface::pump(int budget) {
     if (!sendEnvelope(env, 5 + len)) break;   // outbound full: retry next loop
     _send_cursor++;
   }
+}
+
+// Called right before a guard restart; nothing may be pushed afterwards.
+void WebSocketInterface::saveRing() {
+  if (_ring.count() == 0) return;
+  SPIFFS.remove(RING_FILE);
+  size_t total = SPIFFS.totalBytes(), used = SPIFFS.usedBytes();
+  size_t room = total > used + RING_FILE_MARGIN ? total - used - RING_FILE_MARGIN : 0;
+  unsigned long start = millis();
+  bool ok = false;
+  File f = SPIFFS.open(RING_FILE, "w");
+  if (f) {
+    WsRingSession session;
+    session.bootId = _boot_id;
+    session.gapFirst = _gap_first;
+    session.gapCount = _gap_count;
+    FileSink sink(f);
+    ok = WsRingStore::save(_ring, session, room, sink) && sink.flush();
+    f.close();
+  }
+  if (!ok) SPIFFS.remove(RING_FILE);
+  WSI_LOG("%s %u waiting frames before restart (%lu ms)", ok ? "saved" : "COULD NOT SAVE", (unsigned)_ring.count(), millis() - start);
+}
+
+// Resumes the saved session, if there is one. The file is deleted either way:
+// it must never be used twice (see WsRingStore.h).
+bool WebSocketInterface::restoreRing() {
+  if (!SPIFFS.exists(RING_FILE)) return false;
+  // If the last run crashed, reading this file may be why: never try it twice.
+  uint8_t why = WsGuard::resetReason();
+  if (why == WS_RESET_PANIC || why == WS_RESET_INT_WDT || why == WS_RESET_TASK_WDT || why == WS_RESET_OTHER_WDT) {
+    SPIFFS.remove(RING_FILE);
+    WSI_LOG("last run crashed, discarding the saved frames");
+    return false;
+  }
+  WsRingSession session;
+  bool ok = false;
+  File f = SPIFFS.open(RING_FILE, "r");
+  if (f) {
+    FileSource source(f);
+    ok = WsRingStore::load(_ring, &session, source);
+    f.close();
+  }
+  if ((!SPIFFS.remove(RING_FILE) || SPIFFS.exists(RING_FILE)) && ok) {
+    WSI_LOG("could not delete the saved frames, not using them");
+    _ring.reset(1);
+    ok = false;
+  }
+  if (!ok) { WSI_LOG("saved frames unusable, starting fresh"); return false; }
+  _boot_id = session.bootId;
+  _gap_first = session.gapFirst;
+  _gap_count = session.gapCount;
+  _send_cursor = _ring.oldestSeq();
+  WSI_LOG("restored %u waiting frames from before the restart", (unsigned)_ring.count());
+  return true;
 }
 
 void WebSocketInterface::sendOtaStatuses() {
